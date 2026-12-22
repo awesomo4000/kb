@@ -78,6 +78,8 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     // Open the store
     var store = try FactStore.open(allocator, io, .{ .path = store_path });
     defer store.close();
+    var snapshot = try store.snapshot();
+    defer snapshot.deinit();
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
@@ -85,7 +87,7 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
 
     // No path: list entity types
     if (args.len == 0) {
-        try listEntityTypes(&store, allocator, stdout);
+        try listEntityTypes(&snapshot, allocator, stdout);
         try stdout.flush();
         return;
     }
@@ -94,7 +96,7 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         if (args.len != 3) return error.InvalidArguments;
         const value = try value_json.parseText(allocator, args[2]);
         defer value.deinit(allocator);
-        try listCooccurring(&store, allocator, stdout, &.{.{ .type = args[1], .value = value }}, null);
+        try listCooccurring(&snapshot, allocator, stdout, &.{.{ .type = args[1], .value = value }}, null);
         try stdout.flush();
         return;
     }
@@ -108,7 +110,7 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     // Check if path ends with / (list entities of a type)
     if (path.len > 0 and path[path.len - 1] == '/') {
         const entity_type = path[0 .. path.len - 1];
-        try listEntitiesOfType(&store, allocator, stdout, entity_type);
+        try listEntitiesOfType(&snapshot, allocator, stdout, entity_type);
         try stdout.flush();
         return;
     }
@@ -126,7 +128,7 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
             // Just a type with no id at the end
             if (filters.items.len == 0) {
                 // No filters yet - just list entities of this type
-                try listEntitiesOfType(&store, allocator, stdout, entity_type);
+                try listEntitiesOfType(&snapshot, allocator, stdout, entity_type);
                 try stdout.flush();
                 return;
             } else {
@@ -137,7 +139,7 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         };
         if (entity_id.len == 0) {
             if (filters.items.len == 0) {
-                try listEntitiesOfType(&store, allocator, stdout, entity_type);
+                try listEntitiesOfType(&snapshot, allocator, stdout, entity_type);
                 try stdout.flush();
                 return;
             } else {
@@ -150,18 +152,18 @@ fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     }
 
     if (filters.items.len == 0) {
-        try listEntityTypes(&store, allocator, stdout);
+        try listEntityTypes(&snapshot, allocator, stdout);
         try stdout.flush();
         return;
     }
 
     // Get facts matching all filters (intersection)
-    try listCooccurring(&store, allocator, stdout, filters.items, project_type);
+    try listCooccurring(&snapshot, allocator, stdout, filters.items, project_type);
     try stdout.flush();
 }
 
-fn listEntityTypes(store: *FactStore, allocator: std.mem.Allocator, writer: anytype) !void {
-    const types = store.listEntityTypes(allocator) catch |err| switch (err) {
+fn listEntityTypes(snapshot: *const kb.ReadSnapshot, allocator: std.mem.Allocator, writer: anytype) !void {
+    const types = snapshot.listEntityTypes(allocator) catch |err| switch (err) {
         error.MDB_NOTFOUND => {
             try writer.print("(empty store)\n", .{});
             return;
@@ -180,7 +182,7 @@ fn listEntityTypes(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
 
     for (types) |entity_type| {
         // Count entities of this type
-        const entities = try store.listEntities(entity_type, allocator);
+        const entities = try snapshot.listEntities(entity_type, allocator);
         defer {
             for (entities) |e| e.deinit(allocator);
             allocator.free(entities);
@@ -190,8 +192,8 @@ fn listEntityTypes(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
     }
 }
 
-fn listEntitiesOfType(store: *FactStore, allocator: std.mem.Allocator, writer: anytype, entity_type: []const u8) !void {
-    const entities = try store.listEntities(entity_type, allocator);
+fn listEntitiesOfType(snapshot: *const kb.ReadSnapshot, allocator: std.mem.Allocator, writer: anytype, entity_type: []const u8) !void {
+    const entities = try snapshot.listEntities(entity_type, allocator);
     defer {
         for (entities) |e| e.deinit(allocator);
         allocator.free(entities);
@@ -203,22 +205,19 @@ fn listEntitiesOfType(store: *FactStore, allocator: std.mem.Allocator, writer: a
     }
 }
 
-fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anytype, filters: []const Entity, project_type: ?[]const u8) !void {
+fn listCooccurring(snapshot: *const kb.ReadSnapshot, allocator: std.mem.Allocator, writer: anytype, filters: []const Entity, project_type: ?[]const u8) !void {
     if (filters.len == 0) return;
 
     // Get fact IDs for first filter
-    var fact_ids = try store.getFactsByEntity(filters[0], allocator);
+    var fact_ids = try snapshot.getFactsByEntity(filters[0], allocator);
     defer allocator.free(fact_ids);
 
     // Intersect with remaining filters
     for (filters[1..]) |filter| {
-        const other_ids = try store.getFactsByEntity(filter, allocator);
+        const other_ids = try snapshot.getFactsByEntity(filter, allocator);
         defer allocator.free(other_ids);
 
-        // Intersect (both are sorted by insertion order, so we need to sort first)
-        std.mem.sort(u64, fact_ids, {}, std.sort.asc(u64));
-        std.mem.sort(u64, other_ids, {}, std.sort.asc(u64));
-
+        // Indexed IDs are already in increasing numeric order.
         var intersected: std.ArrayList(u64) = .empty;
         defer intersected.deinit(allocator);
         var i: usize = 0;
@@ -263,7 +262,7 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
     }
 
     for (fact_ids) |fact_id| {
-        const fact = try store.getFact(fact_id, allocator) orelse continue;
+        const fact = try snapshot.getFact(fact_id, allocator) orelse continue;
         defer fact.deinit(allocator);
 
         for (fact.entities) |entity| {
@@ -604,7 +603,8 @@ fn cmdDatalog(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         var store = try FactStore.open(allocator, io, .{ .path = store_path });
         defer store.close();
 
-        var hg_fetcher = HypergraphFetcher.init(&store);
+        var hg_fetcher = try HypergraphFetcher.init(&store);
+        defer hg_fetcher.deinit();
         try eval.loadMappedFacts(
             hg_fetcher.fetcher(),
             accumulated.mappings.items,

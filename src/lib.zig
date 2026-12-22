@@ -3,6 +3,11 @@ const lmdb = @import("lmdb");
 
 pub const FactStore = @import("fact_store.zig").FactStore;
 pub const FactInput = FactStore.FactInput;
+pub const ReadSnapshot = @import("read_snapshot.zig").ReadSnapshot;
+pub const FactIterator = @import("read_snapshot.zig").FactIterator;
+pub const FactIdIterator = @import("read_snapshot.zig").FactIdIterator;
+pub const ValueIterator = @import("read_snapshot.zig").ValueIterator;
+pub const EntityTypeIterator = @import("read_snapshot.zig").EntityTypeIterator;
 pub const Fact = @import("fact.zig").Fact;
 pub const Entity = @import("fact.zig").Entity;
 pub const Value = @import("entity_key.zig").Value;

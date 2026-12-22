@@ -28,8 +28,9 @@ zig build   # Requires Zig 0.17.1
 
 ## Embedding storage without Datalog
 
-The `kb_store` module exports `FactStore`, `FactInput`, `Fact`, `Entity`, and
-`Value`, `ValueType`, and entity-key utilities. It depends on zig-lmdb 0.3.1 (LMDB 1.0.4); it does not
+The `kb_store` module exports `FactStore`, `FactInput`, `Fact`, `Entity`,
+`Value`, `ValueType`, `ReadSnapshot`, streaming iterators, and entity-key utilities.
+It depends on zig-lmdb 0.3.1 (LMDB 1.0.4); it does not
 import the Datalog engine or roaring bitmaps. Select the storage-only build
 when adding the package:
 
@@ -61,13 +62,46 @@ in a Zig executable). Returned facts own their data. Free returned ID slices wit
 allocator. `listEntities` returns `[]Value`: call `deinit(allocator)` on each
 value before freeing the slice. `listEntityTypes` returns owned strings. `addFacts` commits an entire batch atomically.
 Fact IDs are allocated within the write transaction and survive reopening.
-Facts are append-only; the API does not yet expose deletion or query snapshots.
+Facts are append-only; the API does not yet expose deletion.
+
+Use a snapshot for reads that must see the same committed state:
+
+```zig
+var snapshot = try store.snapshot();
+defer snapshot.deinit();
+var ids = try snapshot.factsByEntity(kb.Entity.string("author", "Homer"), allocator);
+defer ids.deinit();
+while (try ids.next()) |fact_id| {
+    const fact = (try snapshot.getFact(fact_id, allocator)).?;
+    defer fact.deinit(allocator);
+    // Use this fact. Later writes are invisible to this snapshot.
+}
+```
+
+Snapshots also expose `facts()`, `entities(domain, allocator)`, and `entityTypes()`
+iterators. Each `next(allocator)` returns an owned fact, value, or domain string;
+ID iterators return scalar IDs. Snapshot collectors provide the same
+`getFactsByEntity`, `listEntities`, and `listEntityTypes` methods as the store.
+Store convenience methods each open their own short-lived snapshot. The CLI
+and `HypergraphFetcher` use a single snapshot across a complete read operation;
+fetcher initialization is fallible and requires `deinit()` before closing its store.
+
+Close iterators before their snapshot, and snapshots before their store. These
+handles own resources and must not be copied or used concurrently. Separate
+snapshots may coexist on one thread or across threads while writes continue;
+sharing a store across threads requires a thread-safe allocator. Keep snapshots
+short-lived because their old pages remain pinned until they close. An iterator
+error ends that iteration; discard it or create a new iterator to retry.
 
 Run storage tests independently with:
 
 ```sh
 zig build test-storage -Dstorage-only=true
 ```
+
+This includes snapshot, concurrent-access, full-map rollback, and interrupted
+writer tests. The latter kills a child with an uncommitted transaction on
+Linux/macOS; it tests process interruption, not power-failure durability.
 
 ## Primitive values and format compatibility
 

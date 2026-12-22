@@ -7,7 +7,8 @@ full typed rule evaluation remain future work.
 ## Public model
 
 `kb_store` exports `Entity { type, value }`, `Value`, `ValueType`, `Fact`,
-`FactInput`, `FactStore`, and key utilities independently of a Datalog engine.
+`FactInput`, `FactStore`, `ReadSnapshot`, streaming iterators, and key utilities
+independently of a Datalog engine.
 `Entity.string(domain, text)` constructs a borrowed string identity. Entity
 and Value clones own their data; explicit deinit methods release owned data.
 Returned facts and entity listings are owned, never borrowed LMDB page slices.
@@ -55,8 +56,17 @@ Large payload storage or indirection is separate future work.
 
 `addFacts` is atomic. The CLI commits batches of 50,000 facts; errors discard
 the pending batch but cannot undo earlier commits. The public API supplies its
-allocator and std.Io. Named roles, deletion, user-controlled read snapshots,
-and a change stream are not part of this increment.
+allocator and std.Io. Named roles, deletion, and a change stream remain future
+work.
+
+`FactStore.snapshot()` pins one committed view of records and all indexes.
+Snapshots provide streaming fact, matching-ID, typed-value, and domain iterators,
+as well as collecting convenience methods. All returned data is owned; callers
+close cursors before snapshots and snapshots before the store. Independent
+snapshots may coexist on one or multiple threads while writers commit. Store
+sharing requires a thread-safe allocator. Named database handles are initialized
+once and reused with each transaction. The CLI and mapping fetcher use one
+snapshot across their related reads.
 
 ## CLI representation
 
@@ -75,7 +85,7 @@ See `examples/typed_store.zig` for a storage-only embedding example.
 | Concern | kb responsibility | zetalog responsibility |
 | --- | --- | --- |
 | Identity and values | Domain-aware entity identity, stable fact IDs, typed persistence | Explicit value semantics and lossless input/output |
-| Joins | Indexed reads, eventually a consistent read snapshot | Relation indexes, join planning and rule evaluation |
+| Joins | Indexed reads within a consistent read snapshot | Relation indexes, join planning and rule evaluation |
 | Recursion and negation | Supply a stable set of base facts | Semi-naive fixpoint evaluation and stratification |
 | Provenance | Preserve source fact IDs and metadata | Track derivation/rule evidence; storage can persist it later |
 | Aggregation | Deliver typed values and defined iteration | Aggregate semantics and execution |
@@ -99,24 +109,22 @@ remain zetalog integration work. Do not add a second general engine to kb.
 - Reject truncated/unknown formats and test the selected compatibility policy.
 - Exercise the same operations through a small embedding example and the CLI.
 
-## Zetalog assessment
+## Zetalog integration status
 
-The local checkout is still the initial extraction at `6eae2d9`, targeting
-Zig 0.16.0 with an older rawr pin. Recursion, bitmap indexes, semi-naive
-iteration, and stratified negation exist. This is a restricted evaluator:
-predicates have arity one or two; rule evaluation handles at most two positive
-atoms; two-atom joins currently require binary relations and a shared variable.
-Some unsupported forms are silently skipped, and fixpoint iteration has a
-10,000-iteration cap without a completion error. Those correctness contracts
-should be addressed before adding provenance, aggregation, or incremental
-maintenance. Semi-naive evaluation within one run does not itself provide
-incremental maintenance across committed database changes.
+The initial extraction review used commit `6eae2d9`. Its restricted string
+engine and Zig 0.16.0 dependency pins are a historical baseline, not an
+assessment of the current checkout. Zetalog is under active development in a
+separate working tree, including validation, general tuple rules, provenance,
+aggregation, and update sessions. Integration must use an agreed, tested
+revision rather than assume those uncommitted interfaces are stable.
 
-No derivation-provenance, aggregate, update-maintenance, or Scheme interface
-was found in the public API. First align its toolchain and dependency pins,
-then make unsupported cases explicit, establish typed tuple input/output, and
-replace kb's duplicate engine through the adapter.
+The remaining integration contract is typed tuple input/output with complete
+entity identity, explicit comparison and aggregate semantics, and shared
+language parsing. KB should retain its storage and `@map` adapter while removing
+its duplicate rule engine. Persistent bitmap ingestion also needs an explicit
+compatibility decision before its implementation is removed.
 
-The unchanged zetalog checkout passed 72 tests under its declared Zig 0.16.0
-toolchain in a disposable copy. That verifies its existing suite, not general
-Datalog coverage or the proposed typed-value interface.
+Do not encode types into strings to cross this boundary: string parsing in
+comparisons and aggregates would lose both identity and numeric semantics.
+Native typed values must preserve domains, primitive tags, integer precision,
+and canonical floats. The engine can intern those values into IDs internally.

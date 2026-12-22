@@ -36,6 +36,41 @@ pub fn build(b: *std.Build) void {
     storage_step.dependOn(&run_storage_tests.step);
     storage_step.dependOn(&run_storage_unit_tests.step);
 
+    const snapshot_mod = b.createModule(.{
+        .root_source_file = b.path("tests/snapshot.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    snapshot_mod.addImport("kb_store", storage_mod);
+    snapshot_mod.addImport("lmdb", lmdb_mod);
+    const snapshot_tests = b.addTest(.{ .root_module = snapshot_mod });
+    const run_snapshot_tests = b.addRunArtifact(snapshot_tests);
+    b.step("test-snapshot", "Test consistent snapshots and streaming reads").dependOn(&run_snapshot_tests.step);
+    storage_step.dependOn(&run_snapshot_tests.step);
+
+    const worker_mod = b.createModule(.{
+        .root_source_file = b.path("tests/persistence_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    worker_mod.addImport("kb_store", storage_mod);
+    worker_mod.addImport("lmdb", lmdb_mod);
+    const persistence_worker = b.addExecutable(.{ .name = "persistence-worker", .root_module = worker_mod });
+    const persistence_options = b.addOptions();
+    persistence_options.addOptionPath("worker_path", persistence_worker.getEmittedBin());
+    const persistence_mod = b.createModule(.{
+        .root_source_file = b.path("tests/persistence.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    persistence_mod.addImport("kb_store", storage_mod);
+    persistence_mod.addImport("lmdb", lmdb_mod);
+    persistence_mod.addOptions("persistence_options", persistence_options);
+    const persistence_tests = b.addTest(.{ .root_module = persistence_mod });
+    const run_persistence_tests = b.addRunArtifact(persistence_tests);
+    b.step("test-persistence", "Test concurrent access and transaction recovery").dependOn(&run_persistence_tests.step);
+    storage_step.dependOn(&run_persistence_tests.step);
+
     const example_mod = b.createModule(.{
         .root_source_file = b.path("examples/typed_store.zig"),
         .target = target,
@@ -144,6 +179,8 @@ pub fn build(b: *std.Build) void {
     // All tests
     const all_tests_step = b.step("test-all", "Run all tests");
     all_tests_step.dependOn(&run_storage_tests.step);
+    all_tests_step.dependOn(&run_snapshot_tests.step);
+    all_tests_step.dependOn(&run_persistence_tests.step);
     all_tests_step.dependOn(&run_storage_unit_tests.step);
     all_tests_step.dependOn(&run_lib_tests.step);
     all_tests_step.dependOn(&run_integration_tests.step);

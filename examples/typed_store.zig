@@ -19,16 +19,20 @@ pub fn main(init: std.process.Init) !void {
         .{ .type = "verified", .value = .{ .boolean = true } },
         .{ .type = "external-id", .value = .{ .bytes = &.{ 0, 255, 7 } } },
     }, "example");
-    const fact = (try store.getFact(id, allocator)).?;
+    var snapshot = try store.snapshot();
+    defer snapshot.deinit();
+    const fact = (try snapshot.getFact(id, allocator)).?;
     defer fact.deinit(allocator);
     std.debug.print("Stored fact {d} with {d} typed participants\n", .{ fact.id, fact.entities.len });
-    const ids = try store.getFactsByEntity(author, allocator);
-    defer allocator.free(ids);
-    std.debug.print("Homer participates in {d} fact(s)\n", .{ids.len});
-    const editions = try store.listEntities("edition", allocator);
-    defer {
-        for (editions) |value| value.deinit(allocator);
-        allocator.free(editions);
+    var ids = try snapshot.factsByEntity(author, allocator);
+    defer ids.deinit();
+    var count: usize = 0;
+    while (try ids.next()) |_| count += 1;
+    std.debug.print("Homer participates in {d} fact(s)\n", .{count});
+    var editions = try snapshot.entities("edition", allocator);
+    defer editions.deinit();
+    while (try editions.next(allocator)) |value| {
+        defer value.deinit(allocator);
+        std.debug.print("Edition: {d}\n", .{value.integer});
     }
-    for (editions) |value| std.debug.print("Edition: {d}\n", .{value.integer});
 }

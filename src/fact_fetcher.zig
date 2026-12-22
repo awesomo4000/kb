@@ -27,12 +27,18 @@ pub const FactFetcher = struct {
     }
 };
 
-/// LMDB-backed implementation of FactFetcher.
+/// LMDB-backed implementation of FactFetcher. All mappings read the same
+/// snapshot, including when other threads commit facts during a load.
+/// Close this fetcher before its store. Returned facts are caller-owned.
 pub const HypergraphFetcher = struct {
-    store: *FactStore,
+    snapshot: @import("read_snapshot.zig").ReadSnapshot,
 
-    pub fn init(store: *FactStore) HypergraphFetcher {
-        return .{ .store = store };
+    pub fn init(store: *FactStore) !HypergraphFetcher {
+        return .{ .snapshot = try store.snapshot() };
+    }
+
+    pub fn deinit(self: *HypergraphFetcher) void {
+        self.snapshot.deinit();
     }
 
     pub fn fetcher(self: *HypergraphFetcher) FactFetcher {
@@ -60,8 +66,8 @@ pub const HypergraphFetcher = struct {
         const anchor = findAnchor(mapping) orelse return error.MappingRequiresConstantAnchor;
 
         // 2. Query LMDB for fact IDs containing this entity
-        const fact_ids = try self.store.getFactsByEntity(anchor, allocator);
-        defer allocator.free(fact_ids);
+        var fact_ids = try self.snapshot.factsByEntity(anchor, allocator);
+        defer fact_ids.deinit();
 
         // 3. Fetch each fact, filter by mapping pattern match
         var results: std.ArrayList(Fact) = .empty;
@@ -70,8 +76,8 @@ pub const HypergraphFetcher = struct {
             results.deinit(allocator);
         }
 
-        for (fact_ids) |fact_id| {
-            const fact = try self.store.getFact(fact_id, allocator) orelse continue;
+        while (try fact_ids.next()) |fact_id| {
+            const fact = try self.snapshot.getFact(fact_id, allocator) orelse return error.InvalidFactId;
             errdefer fact.deinit(allocator);
 
             if (matchesMappingPattern(fact, mapping)) {

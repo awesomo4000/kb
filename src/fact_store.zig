@@ -4,6 +4,8 @@ const Fact = @import("fact.zig").Fact;
 const Entity = @import("fact.zig").Entity;
 const ek = @import("entity_key.zig");
 const Value = ek.Value;
+const snapshots = @import("read_snapshot.zig");
+pub const ReadSnapshot = snapshots.ReadSnapshot;
 
 /// Hypergraph fact store backed by LMDB.
 ///
@@ -16,6 +18,7 @@ pub const FactStore = struct {
     env: lmdb.Environment,
     allocator: std.mem.Allocator,
     max_fact_bytes: usize,
+    databases: snapshots.DatabaseIds,
 
     const Self = @This();
     pub const format_key = "\x00kb-format";
@@ -42,10 +45,12 @@ pub const FactStore = struct {
             .map_size = options.map_size,
             .max_dbs = 8,
             .no_sync = options.no_sync,
+            .no_tls = true,
         });
 
         errdefer env.deinit();
         const txn = try env.transaction(.{ .mode = .ReadWrite });
+        var databases: snapshots.DatabaseIds = undefined;
         {
             errdefer txn.abort();
             const is_new = if (try txn.get(format_key)) |version| blk: {
@@ -59,10 +64,12 @@ pub const FactStore = struct {
                 try txn.set(format_key, format_version);
                 break :blk true;
             };
-            _ = try txn.database("facts", .{ .create = is_new });
-            _ = try txn.database("by_entity", .{ .dup_sort = true, .create = is_new });
-            _ = try txn.database("fact_edges", .{ .dup_sort = true, .create = is_new });
-            _ = try txn.database("entity_list", .{ .dup_sort = true, .create = is_new });
+            databases = .{
+                .facts = (try txn.database("facts", .{ .create = is_new })).dbi,
+                .by_entity = (try txn.database("by_entity", .{ .dup_sort = true, .create = is_new })).dbi,
+                .fact_edges = (try txn.database("fact_edges", .{ .dup_sort = true, .create = is_new })).dbi,
+                .entity_list = (try txn.database("entity_list", .{ .dup_sort = true, .create = is_new })).dbi,
+            };
         }
         try txn.commit();
 
@@ -70,9 +77,11 @@ pub const FactStore = struct {
             .env = env,
             .allocator = allocator,
             .max_fact_bytes = options.max_fact_bytes,
+            .databases = databases,
         };
     }
 
+    /// Close after all snapshots and their iterators have been deinitialized.
     pub fn close(self: *Self) void {
         self.env.deinit();
     }
@@ -108,11 +117,11 @@ pub const FactStore = struct {
         var txn_live = true;
         defer if (txn_live) txn.abort();
 
-        // Open databases - indices use DUPSORT for efficient multi-value storage
-        const facts_db = try txn.database("facts", .{ .create = true });
-        const by_entity_db = try txn.database("by_entity", .{ .dup_sort = true, .create = true });
-        const fact_edges_db = try txn.database("fact_edges", .{ .dup_sort = true, .create = true });
-        const entity_list_db = try txn.database("entity_list", .{ .dup_sort = true, .create = true });
+        // Bind committed handles to this transaction without reopening DBIs.
+        const facts_db = lmdb.Database{ .txn = txn, .dbi = self.databases.facts };
+        const by_entity_db = lmdb.Database{ .txn = txn, .dbi = self.databases.by_entity };
+        const fact_edges_db = lmdb.Database{ .txn = txn, .dbi = self.databases.fact_edges };
+        const entity_list_db = lmdb.Database{ .txn = txn, .dbi = self.databases.entity_list };
 
         // Allocate IDs under the LMDB writer lock, including after reopen.
         // Big-endian keys sort numerically, so the last key is the highest ID.
@@ -172,120 +181,46 @@ pub const FactStore = struct {
         return ids;
     }
 
-    /// Get a fact by ID. Caller owns the returned Fact and must call deinit.
+    /// Open a consistent read view. The store must outlive the snapshot.
+    /// Separate snapshots and writes may run concurrently with a thread-safe
+    /// allocator. Never share one snapshot/iterator between simultaneous calls.
+    pub fn snapshot(self: *const Self) !ReadSnapshot {
+        return .{
+            .txn = try self.env.transaction(.{ .mode = .ReadOnly }),
+            .databases = self.databases,
+            .max_fact_bytes = self.max_fact_bytes,
+            .max_entity_key_size = self.maxEntityKeySize(),
+        };
+    }
+
+    /// One-call snapshot convenience. Returned facts own their data.
     pub fn getFact(self: *Self, fact_id: u64, allocator: std.mem.Allocator) !?Fact {
-        const txn = try self.env.transaction(.{ .mode = .ReadOnly });
-        defer txn.abort();
-
-        const facts_db = try txn.database("facts", .{});
-        const data = try facts_db.get(&encodeU64(fact_id)) orelse return null;
-
-        if (data.len > self.max_fact_bytes) return error.FactTooLarge;
-        const fact = try Fact.deserialize(data, allocator);
-        errdefer fact.deinit(allocator);
-        if (fact.id != fact_id) return error.InvalidFactId;
-        return fact;
+        var view = try self.snapshot();
+        defer view.deinit();
+        return view.getFact(fact_id, allocator);
     }
 
-    /// Query facts by entity. Returns array of fact IDs.
+    /// Materialize matching IDs from one snapshot. Caller frees the slice.
     pub fn getFactsByEntity(self: *Self, entity: Entity, allocator: std.mem.Allocator) ![]u64 {
-        const txn = try self.env.transaction(.{ .mode = .ReadOnly });
-        defer txn.abort();
-
-        const by_entity_db = try txn.database("by_entity", .{ .dup_sort = true });
-
-        // Build entity key
-        try self.validateEntity(entity);
-        const key = try entity.toKey(allocator);
-        defer allocator.free(key);
-
-        // Use cursor to iterate all values for this key
-        var cursor = try by_entity_db.cursor();
-        defer cursor.deinit();
-
-        var ids: std.ArrayList(u64) = .empty;
-        errdefer ids.deinit(allocator);
-
-        // Seek to key, get first value
-        var value = try cursor.goToKeyValue(key);
-        while (value) |v| {
-            if (v.len != 8) return error.InvalidFactId;
-            try ids.append(allocator, decodeU64(v));
-            value = try cursor.goToNextDup();
-        }
-
-        return ids.toOwnedSlice(allocator);
+        var view = try self.snapshot();
+        defer view.deinit();
+        return view.getFactsByEntity(entity, allocator);
     }
 
-    /// List owned typed values for a domain. Deinit each value, then free the slice.
+    /// Materialize typed values from one snapshot. Deinit each, then free slice.
     pub fn listEntities(self: *Self, entity_type: []const u8, allocator: std.mem.Allocator) ![]Value {
-        const txn = try self.env.transaction(.{ .mode = .ReadOnly });
-        defer txn.abort();
-
-        const entity_list_db = try txn.database("entity_list", .{ .dup_sort = true });
-
-        var cursor = try entity_list_db.cursor();
-        defer cursor.deinit();
-
-        var entities: std.ArrayList(Value) = .empty;
-        errdefer {
-            for (entities.items) |value| value.deinit(allocator);
-            entities.deinit(allocator);
-        }
-
-        // Seek to entity type, iterate all values (entity IDs)
-        var value = try cursor.goToKeyValue(entity_type);
-        while (value) |v| {
-            const key = try ek.fromBytes(v);
-            if (!std.mem.eql(u8, entity_type, key.entityType())) return error.InvalidData;
-            try appendOwnedValue(&entities, allocator, key.value());
-            value = try cursor.goToNextDup();
-        }
-
-        return entities.toOwnedSlice(allocator);
+        var view = try self.snapshot();
+        defer view.deinit();
+        return view.listEntities(entity_type, allocator);
     }
 
-    /// List all entity types.
+    /// Materialize domain labels from one snapshot. Free each string and slice.
     pub fn listEntityTypes(self: *Self, allocator: std.mem.Allocator) ![][]const u8 {
-        const txn = try self.env.transaction(.{ .mode = .ReadOnly });
-        defer txn.abort();
-
-        const entity_list_db = try txn.database("entity_list", .{ .dup_sort = true });
-
-        var types: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (types.items) |t| allocator.free(t);
-            types.deinit(allocator);
-        }
-
-        var cursor = try entity_list_db.cursor();
-        defer cursor.deinit();
-
-        // Get first entry
-        _ = try cursor.goToFirst() orelse return types.toOwnedSlice(allocator);
-        const first_entry = try cursor.getCurrentEntry();
-        try appendOwnedString(&types, allocator, first_entry.key);
-
-        // Iterate unique keys only (skip duplicates)
-        while (try cursor.goToNextNoDup()) |entry| {
-            try appendOwnedString(&types, allocator, entry.key);
-        }
-
-        return types.toOwnedSlice(allocator);
+        var view = try self.snapshot();
+        defer view.deinit();
+        return view.listEntityTypes(allocator);
     }
 };
-
-fn appendOwnedValue(list: *std.ArrayList(Value), allocator: std.mem.Allocator, value: Value) !void {
-    const copy = try value.clone(allocator);
-    errdefer copy.deinit(allocator);
-    try list.append(allocator, copy);
-}
-
-fn appendOwnedString(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, value: []const u8) !void {
-    const copy = try allocator.dupe(u8, value);
-    errdefer allocator.free(copy);
-    try list.append(allocator, copy);
-}
 
 fn encodeU64(val: u64) [8]u8 {
     return std.mem.toBytes(std.mem.nativeToBig(u64, val));

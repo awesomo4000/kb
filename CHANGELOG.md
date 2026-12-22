@@ -21,3 +21,7 @@
 - Reject unsupported typed Datalog mappings and ambiguous domain projections; enforce repeated mapping variable identity.
 - Add typed round-trip, boundary, malformed-format, ownership, rollback, and legacy-format regression coverage.
 - Update CI to Zig 0.17.1 and run end-to-end tests in isolated temporary databases.
+- Add explicit read snapshots and streaming fact, entity, domain, and matching-ID iterators with owned results.
+- Reuse committed database handles and support independent snapshots on the same thread or across threads.
+- Keep CLI lookups and complete Datalog mapping loads on one consistent snapshot.
+- Test concurrent readers/writers, full-map batch rollback, and recovery after terminating an uncommitted child writer.

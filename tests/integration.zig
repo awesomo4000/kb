@@ -19,6 +19,37 @@ fn getTempPath(allocator: std.mem.Allocator) ![:0]const u8 {
     return path_z[0..path.len :0];
 }
 
+test "mapping fetcher keeps one read view across committed writes" {
+    const allocator = std.testing.allocator;
+    const path = try getTempPath(allocator);
+    defer allocator.free(path);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+    var store = try FactStore.open(allocator, std.testing.io, .{ .path = path });
+    defer store.close();
+    const first_id = try store.addFact(&.{ Entity.string("rel", "member"), Entity.string("person", "Alice") }, null);
+    var parser = datalog.Parser.init(allocator, "@map member(P) = [rel:member, person:P].");
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var pinned = try HypergraphFetcher.init(&store);
+    defer pinned.deinit();
+    _ = try store.addFact(&.{ Entity.string("rel", "member"), Entity.string("person", "Bob") }, null);
+    const old_facts = try pinned.fetchFacts(parsed.mappings[0], allocator);
+    defer {
+        for (old_facts) |fact| fact.deinit(allocator);
+        allocator.free(old_facts);
+    }
+    try std.testing.expectEqual(@as(usize, 1), old_facts.len);
+    try std.testing.expectEqual(first_id, old_facts[0].id);
+    var fresh = try HypergraphFetcher.init(&store);
+    defer fresh.deinit();
+    const new_facts = try fresh.fetchFacts(parsed.mappings[0], allocator);
+    defer {
+        for (new_facts) |fact| fact.deinit(allocator);
+        allocator.free(new_facts);
+    }
+    try std.testing.expectEqual(@as(usize, 2), new_facts.len);
+}
+
 test "fact store open and close" {
     const allocator = std.testing.allocator;
     const path = try getTempPath(allocator);
@@ -219,7 +250,8 @@ test "datalog with hypergraph source" {
     var eval = BitmapEvaluator.init(allocator, parsed.rules);
     defer eval.deinit();
 
-    var hg_fetcher = HypergraphFetcher.init(&store);
+    var hg_fetcher = try HypergraphFetcher.init(&store);
+    defer hg_fetcher.deinit();
     try eval.loadMappedFacts(hg_fetcher.fetcher(), parsed.mappings);
     try eval.addGroundFacts(parsed.rules);
     try eval.evaluate();
@@ -291,7 +323,8 @@ test "datalog negation with hypergraph source" {
     var eval = BitmapEvaluator.init(allocator, parsed.rules);
     defer eval.deinit();
 
-    var hg_fetcher = HypergraphFetcher.init(&store);
+    var hg_fetcher = try HypergraphFetcher.init(&store);
+    defer hg_fetcher.deinit();
     try eval.loadMappedFacts(hg_fetcher.fetcher(), parsed.mappings);
     try eval.addGroundFacts(parsed.rules);
     try eval.evaluate();
@@ -329,7 +362,8 @@ test "mapped evaluator explicitly rejects non-string arguments" {
     var parser = datalog.Parser.init(allocator, "@map score(V) = [rel:score, value:V].");
     defer parser.deinit();
     const program = try parser.parseProgram();
-    var fetcher = HypergraphFetcher.init(&store);
+    var fetcher = try HypergraphFetcher.init(&store);
+    defer fetcher.deinit();
     var evaluator = BitmapEvaluator.init(allocator, program.rules);
     defer evaluator.deinit();
     try std.testing.expectError(error.UnsupportedMappedValue, evaluator.loadMappedFacts(fetcher.fetcher(), program.mappings));
@@ -356,7 +390,8 @@ test "mapped evaluator rejects string identity collisions across loading calls" 
     );
     defer parser.deinit();
     const program = try parser.parseProgram();
-    var fetcher = HypergraphFetcher.init(&store);
+    var fetcher = try HypergraphFetcher.init(&store);
+    defer fetcher.deinit();
     var evaluator = BitmapEvaluator.init(allocator, program.rules);
     defer evaluator.deinit();
     try evaluator.loadMappedFacts(fetcher.fetcher(), program.mappings[0..1]);
@@ -376,7 +411,8 @@ test "bitmap ingest preserves typed tuples from persistent storage" {
     var parser = datalog.Parser.init(allocator, "@map pair(A, B) = [rel:pair, value:A, value:B].");
     defer parser.deinit();
     const program = try parser.parseProgram();
-    var fetcher = HypergraphFetcher.init(&store);
+    var fetcher = try HypergraphFetcher.init(&store);
+    defer fetcher.deinit();
     var interner = kb.StringInterner.init(allocator);
     defer interner.deinit();
     var relations: kb.relation.RelationMap = .{};
@@ -399,7 +435,8 @@ test "unsupported mapping shapes report errors instead of empty results" {
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
     var store = try FactStore.open(allocator, std.testing.io, .{ .path = path });
     defer store.close();
-    var fetcher = HypergraphFetcher.init(&store);
+    var fetcher = try HypergraphFetcher.init(&store);
+    defer fetcher.deinit();
     var parser = datalog.Parser.init(allocator,
         \\@map triple(A, B, C) = [rel:triple, value:A, value:B, value:C].
         \\@map unanchored(V) = [value:V].
