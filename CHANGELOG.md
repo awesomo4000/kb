@@ -28,3 +28,5 @@
 - Reject unsupported evaluator rule/query shapes, inconsistent arities, and unsafe heads instead of returning incomplete answers.
 - Report fixpoint iteration exhaustion and propagate allocation errors during rule matching.
 - Correct grounded unary rules, constant join heads, and repeated-variable query matching.
+- Preserve interned IDs through allocation failure and reject malformed or duplicate persisted IDs.
+- Make legacy relation construction, insertion, and bitmap loading safe to clean up after allocation failures; discard relations after a failed insert.
