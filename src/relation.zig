@@ -19,8 +19,10 @@ pub const BinaryRelation = struct {
     const Self = @This();
 
     pub fn init(allocator: std.mem.Allocator) !Self {
+        var domain = try RoaringBitmap.init(allocator);
+        errdefer domain.deinit();
         return .{
-            .domain = try RoaringBitmap.init(allocator),
+            .domain = domain,
             .range = try RoaringBitmap.init(allocator),
             .forward = .{},
             .reverse = .{},
@@ -46,23 +48,27 @@ pub const BinaryRelation = struct {
     }
 
     /// Insert a tuple (a, b). Idempotent - duplicates are no-ops.
+    /// On error the relation remains safe to deinitialize, but its indexes may
+    /// be partially updated; discard it rather than querying or persisting it.
     pub fn insert(self: *Self, a: u32, b: u32) !void {
         _ = try self.domain.add(a);
         _ = try self.range.add(b);
 
         // forward[a] |= {b}
-        const fwd_gop = try self.forward.getOrPut(self.allocator, a);
-        if (!fwd_gop.found_existing) {
-            fwd_gop.value_ptr.* = try RoaringBitmap.init(self.allocator);
-        }
-        _ = try fwd_gop.value_ptr.add(b);
+        const fwd = try self.ensureBitmap(&self.forward, a);
+        _ = try fwd.add(b);
 
         // reverse[b] |= {a}
-        const rev_gop = try self.reverse.getOrPut(self.allocator, b);
-        if (!rev_gop.found_existing) {
-            rev_gop.value_ptr.* = try RoaringBitmap.init(self.allocator);
-        }
-        _ = try rev_gop.value_ptr.add(a);
+        const rev = try self.ensureBitmap(&self.reverse, b);
+        _ = try rev.add(a);
+    }
+
+    fn ensureBitmap(self: *Self, map: *std.AutoHashMapUnmanaged(u32, RoaringBitmap), id: u32) !*RoaringBitmap {
+        if (map.getPtr(id)) |bitmap| return bitmap;
+        var bitmap = try RoaringBitmap.init(self.allocator);
+        errdefer bitmap.deinit();
+        try map.put(self.allocator, id, bitmap);
+        return map.getPtr(id).?;
     }
 
     /// Check if (a, b) exists.
@@ -164,13 +170,16 @@ pub fn deinitRelations(relations: *RelationMap, allocator: std.mem.Allocator) vo
 }
 
 /// Persist all relations to the LMDB "bitmaps" database.
+/// Externally serialize this entire call with other transactions that open named
+/// databases in the same environment, including StringInterner persistence.
 pub fn persistRelations(
     relations: *RelationMap,
     env: lmdb.Environment,
     allocator: std.mem.Allocator,
 ) !void {
     const txn = try env.transaction(.{ .mode = .ReadWrite });
-    errdefer txn.abort();
+    var txn_live = true;
+    defer if (txn_live) txn.abort();
 
     const bm_db = try txn.database("bitmaps", .{ .create = true });
 
@@ -200,11 +209,14 @@ pub fn persistRelations(
         }
     }
 
+    txn_live = false; // Commit consumes the transaction even on failure.
     try txn.commit();
 }
 
 /// Load all relations from the LMDB "bitmaps" database.
 /// Returns empty map if database does not exist (first run).
+/// Externally serialize this entire call with other transactions that open named
+/// databases in the same environment, including StringInterner persistence.
 pub fn loadRelations(
     env: lmdb.Environment,
     allocator: std.mem.Allocator,
@@ -296,45 +308,53 @@ fn loadBitmapEntry(
         break :blk null;
     } else null;
 
-    // Ensure relation exists -- IMPORTANT: dupe pred before getOrPut (cursor key lifetime)
-    const owned_pred = try allocator.dupe(u8, pred);
-    const gop = try relations.getOrPut(allocator, owned_pred);
-    if (!gop.found_existing) {
-        // Determine arity from component name
-        if (std.mem.eql(u8, component, "members")) {
-            gop.value_ptr.* = .{ .unary = try UnaryRelation.init(allocator) };
-        } else {
-            gop.value_ptr.* = .{ .binary = try BinaryRelation.init(allocator) };
-        }
-    } else {
-        // Key already existed -- free the dupe we just made
-        allocator.free(owned_pred);
-    }
+    // Publish a fully initialized relation, with an owned predicate key.
+    const relation = relations.getPtr(pred) orelse blk: {
+        const owned_pred = try allocator.dupe(u8, pred);
+        errdefer allocator.free(owned_pred);
+        var new_relation: Relation = if (std.mem.eql(u8, component, "members"))
+            .{ .unary = try UnaryRelation.init(allocator) }
+        else
+            .{ .binary = try BinaryRelation.init(allocator) };
+        errdefer new_relation.deinit();
+        try relations.put(allocator, owned_pred, new_relation);
+        break :blk relations.getPtr(pred).?;
+    };
 
     // Deserialize bitmap and assign to the right field
     var bitmap = try rawr.RoaringBitmap.deserialize(allocator, value);
+    errdefer bitmap.deinit();
 
     if (std.mem.eql(u8, component, "members")) {
-        gop.value_ptr.unary.members.deinit();
-        gop.value_ptr.unary.members = bitmap;
+        if (relation.* != .unary) return error.ArityMismatch;
+        relation.unary.members.deinit();
+        relation.unary.members = bitmap;
     } else if (std.mem.eql(u8, component, "domain")) {
-        gop.value_ptr.binary.domain.deinit();
-        gop.value_ptr.binary.domain = bitmap;
+        if (relation.* != .binary) return error.ArityMismatch;
+        relation.binary.domain.deinit();
+        relation.binary.domain = bitmap;
     } else if (std.mem.eql(u8, component, "range")) {
-        gop.value_ptr.binary.range.deinit();
-        gop.value_ptr.binary.range = bitmap;
+        if (relation.* != .binary) return error.ArityMismatch;
+        relation.binary.range.deinit();
+        relation.binary.range = bitmap;
     } else if (std.mem.eql(u8, component, "fwd")) {
         const eid = entity_id orelse {
             bitmap.deinit();
             return;
         };
-        try gop.value_ptr.binary.forward.put(allocator, eid, bitmap);
+        if (relation.* != .binary) return error.ArityMismatch;
+        const entry = try relation.binary.forward.getOrPut(allocator, eid);
+        if (entry.found_existing) entry.value_ptr.deinit();
+        entry.value_ptr.* = bitmap;
     } else if (std.mem.eql(u8, component, "rev")) {
         const eid = entity_id orelse {
             bitmap.deinit();
             return;
         };
-        try gop.value_ptr.binary.reverse.put(allocator, eid, bitmap);
+        if (relation.* != .binary) return error.ArityMismatch;
+        const entry = try relation.binary.reverse.getOrPut(allocator, eid);
+        if (entry.found_existing) entry.value_ptr.deinit();
+        entry.value_ptr.* = bitmap;
     } else {
         bitmap.deinit(); // unknown component, discard
     }
@@ -518,4 +538,63 @@ test "relation tagged union" {
         },
         .unary => unreachable,
     }
+}
+
+fn exerciseBinaryAllocations(allocator: std.mem.Allocator) !void {
+    var relation = try BinaryRelation.init(allocator);
+    defer relation.deinit();
+    for (0..16) |index| {
+        const a: u32 = @intCast(index);
+        try relation.insert(a, 100 + a);
+        try relation.insert(a, 200 + a);
+        try relation.insert(a, 100 + a);
+    }
+    try std.testing.expectEqual(@as(u64, 32), relation.tupleCount());
+}
+
+test "binary relation initialization and insertion clean up after allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseBinaryAllocations, .{});
+}
+
+fn exerciseBitmapLoading(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var relations: RelationMap = .{};
+    defer deinitRelations(&relations, allocator);
+    try loadBitmapEntry(&relations, "edge\x00domain", bytes, allocator);
+    try loadBitmapEntry(&relations, "edge\x00range", bytes, allocator);
+    try loadBitmapEntry(&relations, "edge\x00fwd\x00\x00\x00\x00\x07", bytes, allocator);
+    try loadBitmapEntry(&relations, "edge\x00rev\x00\x00\x00\x00\x07", bytes, allocator);
+    // Replacement must release the old bitmap instead of leaking it.
+    try loadBitmapEntry(&relations, "edge\x00fwd\x00\x00\x00\x00\x07", bytes, allocator);
+    try loadBitmapEntry(&relations, "edge\x00rev\x00\x00\x00\x00\x07", bytes, allocator);
+    try loadBitmapEntry(&relations, "node\x00members", bytes, allocator);
+
+    const edge = &relations.getPtr("edge").?.binary;
+    try std.testing.expect(edge.domain.contains(42));
+    try std.testing.expect(edge.range.contains(42));
+    try std.testing.expect(edge.getForward(7).?.contains(42));
+    try std.testing.expect(edge.getReverse(7).?.contains(42));
+    try std.testing.expect(relations.getPtr("node").?.unary.contains(42));
+}
+
+test "bitmap loading cleans up allocations and replaced values" {
+    var bitmap = try RoaringBitmap.init(std.testing.allocator);
+    defer bitmap.deinit();
+    _ = try bitmap.add(42);
+    const bytes = try bitmap.serialize(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseBitmapLoading, .{bytes});
+}
+
+test "bitmap loading rejects conflicting arities without invalid cleanup" {
+    const allocator = std.testing.allocator;
+    var bitmap = try RoaringBitmap.init(allocator);
+    defer bitmap.deinit();
+    const bytes = try bitmap.serialize(allocator);
+    defer allocator.free(bytes);
+    var relations: RelationMap = .{};
+    defer deinitRelations(&relations, allocator);
+    try loadBitmapEntry(&relations, "node\x00members", bytes, allocator);
+    try std.testing.expectError(error.ArityMismatch, loadBitmapEntry(&relations, "node\x00domain", bytes, allocator));
+    try loadBitmapEntry(&relations, "edge\x00domain", bytes, allocator);
+    try std.testing.expectError(error.ArityMismatch, loadBitmapEntry(&relations, "edge\x00members", bytes, allocator));
 }

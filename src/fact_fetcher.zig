@@ -27,12 +27,18 @@ pub const FactFetcher = struct {
     }
 };
 
-/// LMDB-backed implementation of FactFetcher.
+/// LMDB-backed implementation of FactFetcher. All mappings read the same
+/// snapshot, including when other threads commit facts during a load.
+/// Close this fetcher before its store. Returned facts are caller-owned.
 pub const HypergraphFetcher = struct {
-    store: *FactStore,
+    snapshot: @import("read_snapshot.zig").ReadSnapshot,
 
-    pub fn init(store: *FactStore) HypergraphFetcher {
-        return .{ .store = store };
+    pub fn init(store: *FactStore) !HypergraphFetcher {
+        return .{ .snapshot = try store.snapshot() };
+    }
+
+    pub fn deinit(self: *HypergraphFetcher) void {
+        self.snapshot.deinit();
     }
 
     pub fn fetcher(self: *HypergraphFetcher) FactFetcher {
@@ -57,21 +63,21 @@ pub const HypergraphFetcher = struct {
         allocator: std.mem.Allocator,
     ) ![]const Fact {
         // 1. Find anchor: first constant in the mapping pattern
-        const anchor = findAnchor(mapping) orelse return &[_]Fact{};
+        const anchor = findAnchor(mapping) orelse return error.MappingRequiresConstantAnchor;
 
         // 2. Query LMDB for fact IDs containing this entity
-        const fact_ids = try self.store.getFactsByEntity(anchor, allocator);
-        defer allocator.free(fact_ids);
+        var fact_ids = try self.snapshot.factsByEntity(anchor, allocator);
+        defer fact_ids.deinit();
 
         // 3. Fetch each fact, filter by mapping pattern match
-        var results: std.ArrayList(Fact) = .{};
+        var results: std.ArrayList(Fact) = .empty;
         errdefer {
             for (results.items) |*f| f.deinit(allocator);
             results.deinit(allocator);
         }
 
-        for (fact_ids) |fact_id| {
-            const fact = try self.store.getFact(fact_id, allocator) orelse continue;
+        while (try fact_ids.next()) |fact_id| {
+            const fact = try self.snapshot.getFact(fact_id, allocator) orelse return error.InvalidFactId;
             errdefer fact.deinit(allocator);
 
             if (matchesMappingPattern(fact, mapping)) {
@@ -90,7 +96,7 @@ pub const HypergraphFetcher = struct {
 pub fn findAnchor(mapping: Mapping) ?Entity {
     for (mapping.pattern) |elem| {
         switch (elem.value) {
-            .constant => |c| return Entity{ .type = elem.entity_type, .id = c },
+            .constant => |c| return Entity{ .type = elem.entity_type, .value = .{ .string = c } },
             .variable => continue,
         }
     }
@@ -104,16 +110,28 @@ pub fn matchesMappingPattern(fact: Fact, mapping: Mapping) bool {
     if (fact.entities.len != mapping.pattern.len) return false;
 
     // Every pattern element must match positionally
-    for (mapping.pattern, fact.entities) |elem, entity| {
+    for (mapping.pattern, fact.entities, 0..) |elem, entity, i| {
         // Entity type must match
         if (!std.mem.eql(u8, elem.entity_type, entity.type)) return false;
 
         // Constants must match exactly
         switch (elem.value) {
             .constant => |c| {
-                if (!std.mem.eql(u8, c, entity.id)) return false;
+                switch (entity.value) {
+                    .string => |text| if (!std.mem.eql(u8, c, text)) return false,
+                    else => return false,
+                }
             },
-            .variable => {}, // Variables match anything
+            .variable => |name| {
+                for (mapping.pattern[0..i], fact.entities[0..i]) |prior, prior_entity| {
+                    switch (prior.value) {
+                        .variable => |prior_name| {
+                            if (std.mem.eql(u8, name, prior_name) and !entity.eql(prior_entity)) return false;
+                        },
+                        .constant => {},
+                    }
+                }
+            },
         }
     }
 
@@ -188,7 +206,7 @@ test "findAnchor returns first constant entity" {
 
     const anchor = findAnchor(mapping).?;
     try std.testing.expectEqualStrings("rel", anchor.type);
-    try std.testing.expectEqualStrings("influenced-by", anchor.id);
+    try std.testing.expectEqualStrings("influenced-by", anchor.value.string);
 }
 
 test "findAnchor returns null for all-variable pattern" {
@@ -220,9 +238,9 @@ test "matchesMappingPattern accepts matching fact" {
     };
 
     const entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "author", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     const fact = Fact{ .id = 1, .entities = &entities, .source = null };
 
@@ -243,9 +261,9 @@ test "matchesMappingPattern rejects wrong arity" {
 
     // Fact has 3 entities, mapping expects 2
     const entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "author", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     const fact = Fact{ .id = 1, .entities = &entities, .source = null };
 
@@ -267,9 +285,9 @@ test "matchesMappingPattern rejects wrong constant" {
 
     // Fact has "translated" instead of "wrote"
     const entities = [_]Entity{
-        .{ .type = "rel", .id = "translated" },
-        .{ .type = "author", .id = "Lattimore" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "translated" } },
+        .{ .type = "author", .value = .{ .string = "Lattimore" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     const fact = Fact{ .id = 1, .entities = &entities, .source = null };
 
@@ -291,9 +309,9 @@ test "matchesMappingPattern rejects wrong entity type" {
 
     // Second entity is "editor" not "author"
     const entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "editor", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "editor", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     const fact = Fact{ .id = 1, .entities = &entities, .source = null };
 
@@ -305,9 +323,9 @@ test "FactFetcher interface with mock" {
 
     // Build some mock facts
     var mock_entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "author", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     var mock_facts = [_]Fact{
         .{ .id = 1, .entities = &mock_entities, .source = null },
@@ -340,5 +358,51 @@ test "FactFetcher interface with mock" {
     }
 
     try std.testing.expectEqual(@as(usize, 1), facts.len);
-    try std.testing.expectEqualStrings("Homer", facts[0].entities[1].id);
+    try std.testing.expectEqualStrings("Homer", facts[0].entities[1].value.string);
+}
+
+test "mapping constants do not coerce primitive values" {
+    const mapping = Mapping{
+        .predicate = "one",
+        .args = &.{},
+        .pattern = &.{.{ .entity_type = "number", .value = .{ .constant = "1" } }},
+    };
+    const text = Fact{ .id = 1, .entities = &.{.{ .type = "number", .value = .{ .string = "1" } }}, .source = null };
+    const integer = Fact{ .id = 2, .entities = &.{.{ .type = "number", .value = .{ .integer = 1 } }}, .source = null };
+    try std.testing.expect(matchesMappingPattern(text, mapping));
+    try std.testing.expect(!matchesMappingPattern(integer, mapping));
+}
+
+test "repeated mapping variables require complete entity identity" {
+    const mapping = Mapping{
+        .predicate = "same",
+        .args = &.{"X"},
+        .pattern = &.{
+            .{ .entity_type = "value", .value = .{ .variable = "X" } },
+            .{ .entity_type = "value", .value = .{ .variable = "X" } },
+        },
+    };
+    const repeated = Fact{ .id = 1, .entities = &.{
+        .{ .type = "value", .value = .{ .integer = 1 } },
+        .{ .type = "value", .value = .{ .integer = 1 } },
+    }, .source = null };
+    const different_tags = Fact{ .id = 2, .entities = &.{
+        .{ .type = "value", .value = .{ .integer = 1 } },
+        .{ .type = "value", .value = .{ .float = 1.0 } },
+    }, .source = null };
+    try std.testing.expect(matchesMappingPattern(repeated, mapping));
+    try std.testing.expect(!matchesMappingPattern(different_tags, mapping));
+    const different_domains = Fact{ .id = 3, .entities = &.{
+        .{ .type = "person", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Homer" } },
+    }, .source = null };
+    const domain_mapping = Mapping{
+        .predicate = "same",
+        .args = &.{"X"},
+        .pattern = &.{
+            .{ .entity_type = "person", .value = .{ .variable = "X" } },
+            .{ .entity_type = "book", .value = .{ .variable = "X" } },
+        },
+    };
+    try std.testing.expect(!matchesMappingPattern(different_domains, domain_mapping));
 }

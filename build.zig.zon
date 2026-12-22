@@ -2,20 +2,26 @@
     .name = .kb,
     .version = "0.0.1",
     .fingerprint = 0x646ca0e7c215d726,
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .lmdb = .{
-            .url = "git+https://github.com/awesomo4000/zig-lmdb#0.2.3",
-            .hash = "lmdb-0.2.3-6TpzoJF2AABKgN4EGtLanvhKlGB1w-6zMAMu5LCZ9q93",
+            .url = "https://github.com/awesomo4000/zig-lmdb/archive/refs/tags/0.3.1.tar.gz",
+            .hash = "lmdb-0.3.1-6TpzoPMyAwCc9MOkEfEGaZa4GFhCZS-lCmQYlAzc3x4M",
         },
         .rawr = .{
-            .url = "git+https://github.com/awesomo4000/rawr#main",
-            .hash = "rawr-0.0.1-qsnO1BbyBAAV_a6OSfOn-lo_lPyXWLzGDnKUoeaV489e",
+            .url = "git+https://github.com/awesomo4000/rawr#0.17.1",
+            .hash = "rawr-0.17.1-qsnO1BEoDQDaEavo2XRTMyTk9SFXSJ5_-oG5pI5uRHdv",
+            .lazy = true,
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "tests",
+        "examples",
+        "README.md",
+        "CHANGELOG.md",
+        "mise.toml",
     },
 }

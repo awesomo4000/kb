@@ -8,3 +8,5 @@ x/
 *.tgz
 misc/
 CLAUDE.md
+
+zig-pkg/

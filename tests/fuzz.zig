@@ -10,25 +10,29 @@ const entity_key = kb.entity_key;
 // =============================================================================
 
 test "fuzz deserialize" {
+    var buffer1: [1024]u8 = undefined;
+    var buffer2: [1024]u8 = undefined;
+    const entities = [_]Entity{
+        .{ .type = "flag", .value = .{ .boolean = true } },
+        .{ .type = "count", .value = .{ .integer = std.math.minInt(i64) } },
+        .{ .type = "score", .value = .{ .float = -0.5 } },
+        .{ .type = "name", .value = .{ .string = "Homer" } },
+        .{ .type = "blob", .value = .{ .bytes = "\x00\xff" } },
+    };
+    const first = Fact{ .id = 42, .entities = &entities, .source = "library" };
+    const second = Fact{ .id = 43, .entities = &.{}, .source = null };
     const corpus = [_][]const u8{
-        // Valid small fact
-        "\x00\x00\x00\x00\x00\x00\x00\x2a" ++ // id = 42
-            "\x00\x00\x00\x01" ++ // 1 entity
-            "\x00\x04" ++ "test" ++ // type = "test"
-            "\x00\x02" ++ "id" ++ // id = "id"
-            "\x00\x00", // no source
-        // Valid fact with source
-        "\x00\x00\x00\x00\x00\x00\x00\x01" ++
-            "\x00\x00\x00\x01" ++
-            "\x00\x04" ++ "type" ++
-            "\x00\x05" ++ "value" ++
-            "\x00\x06" ++ "source",
+        try first.serialize(&buffer1),
+        try second.serialize(&buffer2),
+        "invalid record",
     };
 
     try std.testing.fuzz({}, fuzzDeserialize, .{ .corpus = &corpus });
 }
 
-fn fuzzDeserialize(_: void, input: []const u8) !void {
+fn fuzzDeserialize(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [65536]u8 = undefined;
+    const input = if (smith.in) |corpus_input| corpus_input else input_buffer[0..smith.slice(&input_buffer)];
     var buf: [1024 * 1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const allocator = fba.allocator();
@@ -39,11 +43,17 @@ fn fuzzDeserialize(_: void, input: []const u8) !void {
     var ser_buf: [65536]u8 = undefined;
     const serialized = fact.serialize(&ser_buf) catch return;
 
-    fba.reset();
-    const roundtrip = Fact.deserialize(serialized, allocator) catch return;
+    const roundtrip = Fact.deserialize(serialized, allocator) catch return error.RoundtripDecodeFailure;
 
     if (fact.id != roundtrip.id) return error.IdMismatch;
     if (fact.entities.len != roundtrip.entities.len) return error.EntityCountMismatch;
+    for (fact.entities, roundtrip.entities) |original, restored| {
+        if (!original.eql(restored)) return error.EntityMismatch;
+    }
+    if ((fact.source == null) != (roundtrip.source == null)) return error.SourceMismatch;
+    if (fact.source) |source| {
+        if (!std.mem.eql(u8, source, roundtrip.source.?)) return error.SourceMismatch;
+    }
 }
 
 // =============================================================================
@@ -61,7 +71,9 @@ test "fuzz entity toKey" {
     try std.testing.fuzz({}, fuzzEntityKey, .{ .corpus = &corpus });
 }
 
-fn fuzzEntityKey(_: void, input: []const u8) !void {
+fn fuzzEntityKey(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [65536]u8 = undefined;
+    const input = if (smith.in) |corpus_input| corpus_input else input_buffer[0..smith.slice(&input_buffer)];
     // Split input at first null byte to get type and id
     const sep = std.mem.indexOfScalar(u8, input, 0) orelse return;
     if (sep == 0 or sep >= input.len - 1) return;
@@ -77,7 +89,7 @@ fn fuzzEntityKey(_: void, input: []const u8) !void {
     if (key.len != entity_type.len + 1 + 1 + entity_id.len) return error.KeyLengthMismatch;
     if (!std.mem.startsWith(u8, key, entity_type)) return error.KeyTypeMismatch;
     if (key[entity_type.len] != 0) return error.KeySeparatorMismatch;
-    if (key[entity_type.len + 1] != @intFromEnum(entity_key.ValueType.string)) return error.KeyTypeByteMismatch;
+    if (key[entity_type.len + 1] != @backingInt(entity_key.ValueType.string)) return error.KeyTypeByteMismatch;
     if (!std.mem.endsWith(u8, key, entity_id)) return error.KeyIdMismatch;
 
     // Verify roundtrip through fromBytes
@@ -92,15 +104,19 @@ fn fuzzEntityKey(_: void, input: []const u8) !void {
 
 test "fuzz entity key typed" {
     const corpus = [_][]const u8{
-        "port\x00\x00\x01\xBB", // u16: type_byte % 3 == 0 but sep+1 gives 0x00
-        "host\x00\x01\x0A\x00\x00\x01", // string fallback
-        "val\x00\x02\x00\x2A\x00\x00\x00\x00\x00\x00", // i64
+        "flag\x00\x00\x01",
+        "count\x00\x01\x00\x00\x00\x00\x00\x00\x00\x80",
+        "score\x00\x02\x00\x00\x00\x00\x00\x00\xe0\xbf",
+        "name\x00\x03Homer",
+        "blob\x00\x04\x00\xff",
     };
 
     try std.testing.fuzz({}, fuzzEntityKeyTyped, .{ .corpus = &corpus });
 }
 
-fn fuzzEntityKeyTyped(_: void, input: []const u8) !void {
+fn fuzzEntityKeyTyped(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [65536]u8 = undefined;
+    const input = if (smith.in) |corpus_input| corpus_input else input_buffer[0..smith.slice(&input_buffer)];
     if (input.len < 3) return;
     const sep = std.mem.indexOfScalar(u8, input, 0) orelse return;
     if (sep == 0 or sep >= input.len - 2) return;
@@ -110,16 +126,18 @@ fn fuzzEntityKeyTyped(_: void, input: []const u8) !void {
     const value_data = input[sep + 2 ..];
 
     var buf: [4096]u8 = undefined;
-    const val: entity_key.Value = switch (type_byte % 3) {
-        0 => .{ .string = value_data },
-        1 => if (value_data.len >= 2)
-            .{ .u16_val = std.mem.bytesToValue(u16, value_data[0..2]) }
+    const val: entity_key.Value = switch (type_byte % 5) {
+        0 => if (value_data.len > 0) .{ .boolean = value_data[0] != 0 } else return,
+        1 => if (value_data.len >= 8)
+            .{ .integer = @bitCast(std.mem.bytesToValue(u64, value_data[0..8])) }
         else
             return,
         2 => if (value_data.len >= 8)
-            .{ .i64_val = @bitCast(std.mem.bytesToValue(u64, value_data[0..8])) }
+            .{ .float = @bitCast(std.mem.bytesToValue(u64, value_data[0..8])) }
         else
             return,
+        3 => .{ .string = value_data },
+        4 => .{ .bytes = value_data },
         else => unreachable,
     };
 
@@ -132,19 +150,8 @@ fn fuzzEntityKeyTyped(_: void, input: []const u8) !void {
     // Verify value type roundtrips
     if (decoded.valueType() != val.valueType()) return error.ValueTypeMismatch;
 
-    // Verify value roundtrips
-    switch (val) {
-        .string => |s| {
-            if (!std.mem.eql(u8, decoded.value().string, s)) return error.ValueMismatch;
-        },
-        .u16_val => |v| {
-            if (decoded.value().u16_val != v) return error.ValueMismatch;
-        },
-        .i64_val => |v| {
-            if (decoded.value().i64_val != v) return error.ValueMismatch;
-        },
-        else => {},
-    }
+    // Equality includes the primitive tag and canonical float zero semantics.
+    if (!decoded.value().eql(val)) return error.ValueMismatch;
 }
 
 // =============================================================================
@@ -162,15 +169,18 @@ test "fuzz factstore add (corpus only)" {
         "type\x00id",
     };
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const path = "/tmp/fuzz-factstore-corpus";
-    std.fs.deleteTreeAbsolute(path) catch {};
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    var random: [16]u8 = undefined;
+    std.testing.io.random(&random);
+    const path = try std.fmt.allocPrintSentinel(allocator, "/tmp/kb-fuzz-{s}", .{std.fmt.bytesToHex(random, .lower)}, 0);
+    defer allocator.free(path);
+    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
 
-    var store = try FactStore.open(allocator, .{ .path = path, .no_sync = true });
+    var store = try FactStore.open(allocator, std.testing.io, .{ .path = path, .no_sync = true });
     defer store.close();
 
     for (corpus) |input| {
@@ -186,12 +196,19 @@ test "fuzz factstore add (corpus only)" {
             const next = iter.next() orelse break;
             if (next.len == 0) continue;
 
-            entities_buf[entity_count] = .{ .type = part, .id = next };
+            entities_buf[entity_count] = .{ .type = part, .value = .{ .string = next } };
             entity_count += 1;
         }
 
         if (entity_count == 0) continue;
 
-        _ = store.addFact(entities_buf[0..entity_count], "fuzz") catch continue;
+        const entities = entities_buf[0..entity_count];
+        const id = try store.addFact(entities, "fuzz");
+        const fact = (try store.getFact(id, allocator)) orelse return error.MissingStoredFact;
+        defer fact.deinit(allocator);
+        try std.testing.expectEqual(entities.len, fact.entities.len);
+        for (entities, fact.entities) |original, restored| {
+            try std.testing.expect(original.eql(restored));
+        }
     }
 }

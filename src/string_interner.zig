@@ -17,7 +17,7 @@ pub const StringInterner = struct {
     pub fn init(backing: std.mem.Allocator) Self {
         return .{
             .forward = .{},
-            .reverse = .{},
+            .reverse = .empty,
             .next_id = 0,
             .arena = std.heap.ArenaAllocator.init(backing),
         };
@@ -30,16 +30,21 @@ pub const StringInterner = struct {
 
     /// Intern a string. Returns existing ID or assigns a new one.
     /// The string is copied into the arena - caller's copy can be freed.
+    /// Allocation failure leaves the existing IDs and lookup tables unchanged.
     pub fn intern(self: *Self, str: []const u8) !u32 {
         if (self.forward.get(str)) |id| return id;
 
         const id = self.next_id;
-        self.next_id += 1;
+        const next_id = std.math.add(u32, id, 1) catch return error.StringIdExhausted;
 
         const alloc = self.arena.allocator();
+        // Finish all fallible work before publishing either side of the mapping.
+        try self.forward.ensureUnusedCapacity(alloc, 1);
+        try self.reverse.ensureUnusedCapacity(alloc, 1);
         const owned = try alloc.dupe(u8, str);
-        try self.forward.put(alloc, owned, id);
-        try self.reverse.append(alloc, owned);
+        self.forward.putAssumeCapacityNoClobber(owned, id);
+        self.reverse.appendAssumeCapacity(owned);
+        self.next_id = next_id;
 
         return id;
     }
@@ -61,9 +66,12 @@ pub const StringInterner = struct {
     }
 
     /// Persist entire interner to LMDB. Call after ingest completes.
+    /// Externally serialize this entire call with other transactions that open
+    /// named databases in the same environment, including legacy relation helpers.
     pub fn persist(self: *const Self, env: lmdb.Environment) !void {
         const txn = try env.transaction(.{ .mode = .ReadWrite });
-        errdefer txn.abort();
+        var txn_live = true;
+        defer if (txn_live) txn.abort();
 
         const fwd_db = try txn.database("intern_fwd", .{ .create = true });
         const rev_db = try txn.database("intern_rev", .{ .create = true });
@@ -77,11 +85,14 @@ pub const StringInterner = struct {
             try rev_db.set(&id_be, str);
         }
 
+        txn_live = false; // Commit consumes the transaction even on failure.
         try txn.commit();
     }
 
     /// Load interner from LMDB. Call at evaluation startup.
     /// Returns empty interner if database doesn't exist (first run).
+    /// Externally serialize this entire call with other transactions that open
+    /// named databases in the same environment, including legacy relation helpers.
     pub fn load(backing: std.mem.Allocator, env: lmdb.Environment) !Self {
         var self = Self.init(backing);
         errdefer self.deinit();
@@ -103,11 +114,10 @@ pub const StringInterner = struct {
 
         while (true) {
             const entry = try cursor.getCurrentEntry();
-            const alloc = self.arena.allocator();
-            const owned = try alloc.dupe(u8, entry.value);
-            try self.reverse.append(alloc, owned);
-            try self.forward.put(alloc, owned, self.next_id);
-            self.next_id += 1;
+            if (entry.key.len != 4) return error.InvalidInternerData;
+            const id = std.mem.readInt(u32, entry.key[0..4], .big);
+            if (id != self.next_id or self.lookup(entry.value) != null) return error.InvalidInternerData;
+            _ = try self.intern(entry.value);
 
             _ = try cursor.goToNext() orelse break;
         }
@@ -185,4 +195,52 @@ test "count tracks unique strings" {
     try std.testing.expectEqual(@as(u32, 2), si.count());
     _ = try si.intern("a"); // duplicate
     try std.testing.expectEqual(@as(u32, 2), si.count());
+}
+
+test "intern allocation failures preserve IDs and allow retry" {
+    // Disable in-place growth so every backing allocation is exercised by the
+    // failure index, including arena growth after some strings were interned.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        var si = StringInterner.init(failing.allocator());
+        defer si.deinit();
+        var failed = false;
+        for (0..64) |index| {
+            var buffer: [128]u8 = undefined;
+            const str = try std.fmt.bufPrint(&buffer, "entity-{d}-with-enough-text-to-exercise-arena-growth", .{index});
+            const id = si.intern(str) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(@as(u32, @intCast(index)), si.next_id);
+                try std.testing.expectEqual(index, si.reverse.items.len);
+                try std.testing.expectEqual(index, si.forward.count());
+                try std.testing.expectEqual(@as(?u32, null), si.lookup(str));
+
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                try std.testing.expectEqual(@as(u32, @intCast(index)), try si.intern(str));
+                try std.testing.expectEqualStrings(str, si.resolve(@intCast(index)));
+                for (si.reverse.items, 0..) |existing, previous_id| {
+                    try std.testing.expectEqual(@as(?u32, @intCast(previous_id)), si.lookup(existing));
+                }
+                failed = true;
+                break;
+            };
+            try std.testing.expectEqual(@as(u32, @intCast(index)), id);
+        }
+        if (!failed) break;
+    }
+    try std.testing.expect(fail_index > 1);
+}
+
+test "intern reports exhausted IDs before modifying state" {
+    var si = StringInterner.init(std.testing.allocator);
+    defer si.deinit();
+    si.next_id = std.math.maxInt(u32);
+    try std.testing.expectError(error.StringIdExhausted, si.intern("overflow"));
+    try std.testing.expectEqual(@as(u32, 0), si.count());
+    try std.testing.expectEqual(@as(?u32, null), si.lookup("overflow"));
 }

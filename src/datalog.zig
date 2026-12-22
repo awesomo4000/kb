@@ -296,9 +296,7 @@ pub const Parser = struct {
     pub fn formatError(self: *const Parser, writer: anytype) !void {
         if (self.error_line == 0) return;
 
-        try writer.print("error: {s} at line {}, col {}\n", .{
-            self.error_msg, self.error_line, self.error_col
-        });
+        try writer.print("error: {s} at line {}, col {}\n", .{ self.error_msg, self.error_line, self.error_col });
 
         // Find the line in source
         var line_start: usize = 0;
@@ -355,10 +353,10 @@ pub const Parser = struct {
     };
 
     pub fn parseProgram(self: *Parser) !ParseResult {
-        var rules: std.ArrayList(Rule) = .{};
-        var queries: std.ArrayList([]Atom) = .{};
-        var mappings: std.ArrayList(Mapping) = .{};
-        var includes: std.ArrayList([]const u8) = .{};
+        var rules: std.ArrayList(Rule) = .empty;
+        var queries: std.ArrayList([]Atom) = .empty;
+        var mappings: std.ArrayList(Mapping) = .empty;
+        var includes: std.ArrayList([]const u8) = .empty;
 
         while (self.current.type != .eof) {
             if (self.current.type == .at) {
@@ -431,7 +429,7 @@ pub const Parser = struct {
 
     /// Parse a rule body as []BodyElement (supports `not` for negation).
     fn parseBody(self: *Parser) ParseError![]BodyElement {
-        var elements: std.ArrayList(BodyElement) = .{};
+        var elements: std.ArrayList(BodyElement) = .empty;
 
         const first = try self.parseBodyElement();
         try elements.append(self.allocator(), first);
@@ -512,7 +510,7 @@ pub const Parser = struct {
 
     /// Parse a query body as []Atom (no negation support, used for `?-` lines).
     fn parseQueryBody(self: *Parser) ParseError![]Atom {
-        var atoms: std.ArrayList(Atom) = .{};
+        var atoms: std.ArrayList(Atom) = .empty;
 
         const first = try self.parseAtom();
         try atoms.append(self.allocator(), first);
@@ -537,7 +535,7 @@ pub const Parser = struct {
 
         try self.expect(.lparen);
 
-        var terms: std.ArrayList(Term) = .{};
+        var terms: std.ArrayList(Term) = .empty;
 
         if (self.current.type != .rparen) {
             const first = try self.parseTerm();
@@ -610,7 +608,7 @@ pub const Parser = struct {
 
         // Parse argument list
         try self.expect(.lparen);
-        var args: std.ArrayList([]const u8) = .{};
+        var args: std.ArrayList([]const u8) = .empty;
 
         if (self.current.type != .rparen) {
             // First argument (must be variable - uppercase)
@@ -648,7 +646,7 @@ pub const Parser = struct {
         }
         self.advance();
 
-        var pattern: std.ArrayList(Mapping.PatternElement) = .{};
+        var pattern: std.ArrayList(Mapping.PatternElement) = .empty;
 
         if (self.current.type != .rbracket) {
             // First element
@@ -941,9 +939,9 @@ test "parser error formatting" {
     // Print the formatted error to a buffer
     std.debug.print("\n--- Error formatting demo ---\n", .{});
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try parser.formatError(fbs.writer());
-    std.debug.print("{s}", .{fbs.getWritten()});
+    var fbs = std.Io.Writer.fixed(&buf);
+    try parser.formatError(&fbs);
+    std.debug.print("{s}", .{fbs.buffered()});
     std.debug.print("-----------------------------\n", .{});
 }
 
