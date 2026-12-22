@@ -1,0 +1,22 @@
+# Changelog
+
+## Unreleased - 12/21/2026
+
+- Pin Zig 0.17.1, zig-lmdb 0.3.1 (LMDB 1.0.4), and rawr 0.17.1.
+- Migrate library, CLI, tests, and benchmark I/O and container APIs.
+- Export a standalone `kb_store` module and storage-only build option.
+- Allocate fact IDs within the LMDB write transaction to preserve existing facts after reopening and roll back failed batches.
+- Initialize indexes when opening a store so empty-store reads return empty results.
+- Avoid aborting LMDB transactions after commit has consumed them.
+- Reject truncated fact records and clean up partial allocations on decode failures.
+- Validate serialization length fields before narrowing integer conversions.
+- Add persistence, rollback, empty-store, truncation, and allocation-failure regression tests.
+- Restore full CLI/Datalog builds with the published rawr release; storage-only builds do not fetch or build rawr.
+- Fix entity and entity-type listing leaks when allocating the result list fails.
+- Replace domain-specific scalar tags with boolean, i64, finite f64, UTF-8 string, and bytes throughout the public entity API, records, and indexes.
+- Introduce explicit environment and record versions; reject legacy databases for re-ingestion without overwriting them.
+- Preserve domain/type identity, canonicalize floating-point zero, and retain ordered/repeated fact participants and null versus empty source metadata.
+- Replace fixed record/key buffers with sized allocations and explicit LMDB index and configurable record limits.
+- Add tagged JSON ingestion, typed CLI lookup/display, and a standalone embedding example.
+- Reject unsupported typed Datalog mappings and ambiguous domain projections; enforce repeated mapping variable identity.
+- Add typed round-trip, boundary, malformed-format, ownership, rollback, and legacy-format regression coverage.

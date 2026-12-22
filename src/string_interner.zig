@@ -17,7 +17,7 @@ pub const StringInterner = struct {
     pub fn init(backing: std.mem.Allocator) Self {
         return .{
             .forward = .{},
-            .reverse = .{},
+            .reverse = .empty,
             .next_id = 0,
             .arena = std.heap.ArenaAllocator.init(backing),
         };
@@ -63,7 +63,8 @@ pub const StringInterner = struct {
     /// Persist entire interner to LMDB. Call after ingest completes.
     pub fn persist(self: *const Self, env: lmdb.Environment) !void {
         const txn = try env.transaction(.{ .mode = .ReadWrite });
-        errdefer txn.abort();
+        var txn_live = true;
+        defer if (txn_live) txn.abort();
 
         const fwd_db = try txn.database("intern_fwd", .{ .create = true });
         const rev_db = try txn.database("intern_rev", .{ .create = true });
@@ -77,6 +78,7 @@ pub const StringInterner = struct {
             try rev_db.set(&id_be, str);
         }
 
+        txn_live = false; // Commit consumes the transaction even on failure.
         try txn.commit();
     }
 

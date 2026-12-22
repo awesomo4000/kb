@@ -1,203 +1,216 @@
 const std = @import("std");
 
-/// Value type tag — one byte in the encoded key, placed after the \x00 separator.
+/// Primitive tags in the versioned storage format. Their order defines the
+/// ordering between otherwise incomparable primitive types.
 pub const ValueType = enum(u8) {
-    string = 0x01,
-    u16_val = 0x02,
-    u32_val = 0x03,
-    i64_val = 0x04,
-    u64_val = 0x05,
-    uuid = 0x06,
-    ipv4 = 0x07,
-    ipv6 = 0x08,
-    bytes = 0x09,
+    boolean = 1,
+    integer = 2,
+    float = 3,
+    string = 4,
+    bytes = 5,
 
-    /// Number of bytes the encoded value occupies (excluding the type tag).
-    /// Returns null for variable-length types (string, bytes) — these
-    /// consume everything to the end of the key.
     pub fn fixedLen(self: ValueType) ?usize {
         return switch (self) {
-            .u16_val => 2,
-            .u32_val, .ipv4 => 4,
-            .i64_val, .u64_val => 8,
-            .uuid, .ipv6 => 16,
+            .boolean => 1,
+            .integer, .float => 8,
             .string, .bytes => null,
         };
     }
 };
 
-/// A typed entity value.
-pub const Value = union(enum) {
+/// Primitive values supplied by an application. Slices are borrowed unless
+/// obtained from clone(). Domain labels and primitive types are independent.
+/// Equality never coerces between types. Floats must be finite; both signs of
+/// zero denote the same value and are stored as positive zero.
+pub const Value = union(ValueType) {
+    boolean: bool,
+    integer: i64,
+    float: f64,
     string: []const u8,
-    u16_val: u16,
-    u32_val: u32,
-    i64_val: i64,
-    u64_val: u64,
-    uuid: [16]u8,
-    ipv4: u32,
-    ipv6: [16]u8,
     bytes: []const u8,
 
-    /// Returns the ValueType tag for this value.
     pub fn valueType(self: Value) ValueType {
         return switch (self) {
+            .boolean => .boolean,
+            .integer => .integer,
+            .float => .float,
             .string => .string,
-            .u16_val => .u16_val,
-            .u32_val => .u32_val,
-            .i64_val => .i64_val,
-            .u64_val => .u64_val,
-            .uuid => .uuid,
-            .ipv4 => .ipv4,
-            .ipv6 => .ipv6,
             .bytes => .bytes,
         };
     }
-};
 
-/// An encoded entity key. Bytes are borrowed — they reference the buffer
-/// passed to encode() or an LMDB value slice passed to fromBytes().
-pub const EntityKey = struct {
-    /// Must be a valid encoded key from `encode()` or `fromBytes()`.
-    raw: []const u8,
-
-    /// Decode the entity type portion (bytes before the \x00 separator).
-    pub fn entityType(self: EntityKey) []const u8 {
-        const sep = std.mem.indexOfScalar(u8, self.raw, 0).?;
-        return self.raw[0..sep];
+    pub fn validate(self: Value) !void {
+        switch (self) {
+            .float => |v| if (!std.math.isFinite(v)) return error.NonFiniteFloat,
+            .string => |v| if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidUtf8,
+            .boolean, .integer, .bytes => {},
+        }
     }
 
-    /// Decode the value portion (after the \x00 separator + type tag).
-    pub fn value(self: EntityKey) Value {
-        const sep = std.mem.indexOfScalar(u8, self.raw, 0).?;
-        const type_tag: ValueType = @enumFromInt(self.raw[sep + 1]);
-        const value_bytes = self.raw[sep + 2 ..];
-
-        return switch (type_tag) {
-            .string => .{ .string = value_bytes },
-            .u16_val => .{ .u16_val = std.mem.bigToNative(u16, std.mem.bytesToValue(u16, value_bytes[0..2])) },
-            .u32_val => .{ .u32_val = std.mem.bigToNative(u32, std.mem.bytesToValue(u32, value_bytes[0..4])) },
-            .i64_val => .{ .i64_val = decodeI64(value_bytes[0..8].*) },
-            .u64_val => .{ .u64_val = std.mem.bigToNative(u64, std.mem.bytesToValue(u64, value_bytes[0..8])) },
-            .uuid => .{ .uuid = value_bytes[0..16].* },
-            .ipv4 => .{ .ipv4 = std.mem.bigToNative(u32, std.mem.bytesToValue(u32, value_bytes[0..4])) },
-            .ipv6 => .{ .ipv6 = value_bytes[0..16].* },
-            .bytes => .{ .bytes = value_bytes },
+    /// Validate and canonicalize without allocating; slice values stay borrowed.
+    pub fn normalized(self: Value) !Value {
+        try self.validate();
+        return switch (self) {
+            .float => |v| .{ .float = if (v == 0) 0 else v },
+            else => self,
         };
     }
 
-    /// Return the ValueType tag without decoding the full value.
-    pub fn valueType(self: EntityKey) ValueType {
-        const sep = std.mem.indexOfScalar(u8, self.raw, 0).?;
-        return @enumFromInt(self.raw[sep + 1]);
+    pub fn eql(self: Value, other: Value) bool {
+        if (self.valueType() != other.valueType()) return false;
+        return switch (self) {
+            .boolean => |v| v == other.boolean,
+            .integer => |v| v == other.integer,
+            .float => |v| std.math.isFinite(v) and v == other.float,
+            .string => |v| std.mem.eql(u8, v, other.string),
+            .bytes => |v| std.mem.eql(u8, v, other.bytes),
+        };
     }
 
-    /// Raw encoded bytes for LMDB storage or interner key.
+    /// Return an owned, validated copy. Caller must call deinit().
+    pub fn clone(self: Value, allocator: std.mem.Allocator) !Value {
+        const canonical = try self.normalized();
+        return switch (canonical) {
+            .string => |v| .{ .string = try allocator.dupe(u8, v) },
+            .bytes => |v| .{ .bytes = try allocator.dupe(u8, v) },
+            else => canonical,
+        };
+    }
+
+    /// Release a value obtained from clone(); never call on a borrowed value.
+    pub fn deinit(self: Value, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .string => |v| allocator.free(v),
+            .bytes => |v| allocator.free(v),
+            .boolean, .integer, .float => {},
+        }
+    }
+};
+
+/// Validated encoded entity identity: UTF-8 domain, NUL, primitive tag, value.
+/// All bytes are borrowed. Construct via encode() or fromBytes(), not a struct
+/// literal. Within one domain/type, byte ordering is value ordering.
+pub const EntityKey = struct {
+    raw: []const u8,
+
+    pub fn entityType(self: EntityKey) []const u8 {
+        return self.raw[0..separator(self.raw)];
+    }
+
+    pub fn valueType(self: EntityKey) ValueType {
+        return @fromBackingInt(@intCast(self.raw[separator(self.raw) + 1]));
+    }
+
+    /// Decode without allocation; string and byte slices borrow the key.
+    pub fn value(self: EntityKey) Value {
+        const payload = self.raw[separator(self.raw) + 2 ..];
+        return switch (self.valueType()) {
+            .boolean => .{ .boolean = payload[0] == 1 },
+            .integer => .{ .integer = @bitCast(readU64(payload) ^ sign_bit) },
+            .float => .{ .float = decodeFloat(readU64(payload)) },
+            .string => .{ .string = payload },
+            .bytes => .{ .bytes = payload },
+        };
+    }
+
     pub fn asBytes(self: EntityKey) []const u8 {
         return self.raw;
     }
 };
 
-/// Encode an entity key into the provided buffer.
-pub fn encode(buf: []u8, entity_type: []const u8, val: Value) !EntityKey {
-    if (std.mem.indexOfScalar(u8, entity_type, 0) != null) return error.InvalidEntityType;
-    const value_len: usize = switch (val) {
-        .string => |s| s.len,
-        .u16_val => 2,
-        .u32_val, .ipv4 => 4,
-        .i64_val, .u64_val => 8,
-        .uuid, .ipv6 => 16,
-        .bytes => |b| b.len,
+/// Validate an entity domain and value and return the required buffer length.
+/// This function does not impose a database-specific index size limit.
+pub fn encodedLen(entity_type: []const u8, val: Value) !usize {
+    try validateEntityType(entity_type);
+    try val.validate();
+    const payload_len: usize = switch (val) {
+        .boolean => 1,
+        .integer, .float => 8,
+        .string => |v| v.len,
+        .bytes => |v| v.len,
     };
-    const total_len = entity_type.len + 1 + 1 + value_len; // type + \x00 + tag + value
+    const prefix_len = std.math.add(usize, entity_type.len, 2) catch return error.ValueTooLarge;
+    return std.math.add(usize, prefix_len, payload_len) catch return error.ValueTooLarge;
+}
+
+/// Encode and canonicalize a value in caller-owned memory. No allocation.
+pub fn encode(buf: []u8, entity_type: []const u8, val: Value) !EntityKey {
+    const total_len = try encodedLen(entity_type, val);
     if (total_len > buf.len) return error.BufferTooSmall;
-
-    // Write entity type
+    const canonical = try val.normalized();
     @memcpy(buf[0..entity_type.len], entity_type);
-    // Null separator
     buf[entity_type.len] = 0;
-    // Type tag
-    buf[entity_type.len + 1] = @intFromEnum(val.valueType());
-    // Value bytes
-    const vstart = entity_type.len + 2;
-    switch (val) {
-        .string => |s| @memcpy(buf[vstart..][0..s.len], s),
-        .u16_val => |v| @as(*[2]u8, @ptrCast(buf[vstart..][0..2])).* = std.mem.toBytes(std.mem.nativeToBig(u16, v)),
-        .u32_val => |v| @as(*[4]u8, @ptrCast(buf[vstart..][0..4])).* = std.mem.toBytes(std.mem.nativeToBig(u32, v)),
-        .i64_val => |v| @as(*[8]u8, @ptrCast(buf[vstart..][0..8])).* = encodeI64(v),
-        .u64_val => |v| @as(*[8]u8, @ptrCast(buf[vstart..][0..8])).* = std.mem.toBytes(std.mem.nativeToBig(u64, v)),
-        .uuid => |v| @as(*[16]u8, @ptrCast(buf[vstart..][0..16])).* = v,
-        .ipv4 => |v| @as(*[4]u8, @ptrCast(buf[vstart..][0..4])).* = std.mem.toBytes(std.mem.nativeToBig(u32, v)),
-        .ipv6 => |v| @as(*[16]u8, @ptrCast(buf[vstart..][0..16])).* = v,
-        .bytes => |b| @memcpy(buf[vstart..][0..b.len], b),
+    buf[entity_type.len + 1] = @backingInt(canonical.valueType());
+    const payload = buf[entity_type.len + 2 .. total_len];
+    switch (canonical) {
+        .boolean => |v| payload[0] = @intFromBool(v),
+        .integer => |v| writeU64(payload, @as(u64, @bitCast(v)) ^ sign_bit),
+        .float => |v| {
+            const bits: u64 = @bitCast(v);
+            writeU64(payload, if (bits & sign_bit != 0) ~bits else bits ^ sign_bit);
+        },
+        .string => |v| @memcpy(payload, v),
+        .bytes => |v| @memcpy(payload, v),
     }
-
-    return EntityKey{ .raw = buf[0..total_len] };
+    return .{ .raw = buf[0..total_len] };
 }
 
-/// Convenience: encode an entity type + bare string value.
-pub fn encodeString(buf: []u8, entity_type: []const u8, id: []const u8) !EntityKey {
-    return encode(buf, entity_type, .{ .string = id });
+pub fn encodeString(buf: []u8, entity_type: []const u8, value: []const u8) !EntityKey {
+    return encode(buf, entity_type, .{ .string = value });
 }
 
-/// Decode an EntityKey from raw bytes.
-/// The returned EntityKey borrows the input slice.
+/// Validate an encoded identity, including canonical float and Boolean forms.
+/// Unknown tags, invalid UTF-8, non-finite floats, and negative zero are rejected.
 pub fn fromBytes(raw: []const u8) !EntityKey {
     const sep = std.mem.indexOfScalar(u8, raw, 0) orelse return error.InvalidKey;
     if (sep + 1 >= raw.len) return error.InvalidKey;
-
-    // Validate the type tag is a known value
-    const tag_byte = raw[sep + 1];
-    const type_tag: ValueType = std.meta.intToEnum(ValueType, tag_byte) catch return error.InvalidKey;
-
-    const value_bytes = raw[sep + 2 ..];
-
-    // For fixed-width types, validate length matches expected size
-    if (type_tag.fixedLen()) |expected| {
-        if (value_bytes.len != expected) return error.InvalidKey;
+    validateEntityType(raw[0..sep]) catch return error.InvalidKey;
+    const tag = std.enums.fromInt(ValueType, raw[sep + 1]) orelse return error.InvalidKey;
+    const payload = raw[sep + 2 ..];
+    if (tag.fixedLen()) |expected| {
+        if (payload.len != expected) return error.InvalidKey;
     }
-
-    return EntityKey{ .raw = raw };
+    switch (tag) {
+        .boolean => if (payload[0] > 1) return error.InvalidKey,
+        .float => {
+            const v = decodeFloat(readU64(payload));
+            if (!std.math.isFinite(v) or @as(u64, @bitCast(v)) == sign_bit) return error.InvalidKey;
+        },
+        .string => if (!std.unicode.utf8ValidateSlice(payload)) return error.InvalidKey,
+        .integer, .bytes => {},
+    }
+    return .{ .raw = raw };
 }
 
-/// Compare two encoded values semantically.
-/// For same-type keys, compares values in their natural order.
-/// For different types, falls back to type tag order.
+/// Compare only primitive values; domain labels are deliberately ignored.
+/// Same-type values use natural order; different types use primitive tag order.
+/// Compare complete asBytes() slices when ordering full entity identities.
 pub fn compareValues(a: EntityKey, b: EntityKey) std.math.Order {
-    const a_type = a.valueType();
-    const b_type = b.valueType();
-
-    if (a_type != b_type) {
-        return std.math.order(@intFromEnum(a_type), @intFromEnum(b_type));
-    }
-
-    // Same type — compare value bytes directly (encodings are order-preserving)
-    const a_sep = std.mem.indexOfScalar(u8, a.raw, 0).?;
-    const b_sep = std.mem.indexOfScalar(u8, b.raw, 0).?;
-    const a_val_bytes = a.raw[a_sep + 2 ..];
-    const b_val_bytes = b.raw[b_sep + 2 ..];
-
-    return std.mem.order(u8, a_val_bytes, b_val_bytes);
+    return std.mem.order(u8, a.raw[separator(a.raw) + 1 ..], b.raw[separator(b.raw) + 1 ..]);
 }
 
-// =============================================================================
-// Internal encoding helpers
-// =============================================================================
+const sign_bit: u64 = @as(u64, 1) << 63;
 
-fn encodeI64(val: i64) [8]u8 {
-    const as_u64: u64 = @bitCast(val);
-    const flipped = as_u64 ^ (@as(u64, 1) << 63);
-    return std.mem.toBytes(std.mem.nativeToBig(u64, flipped));
+fn validateEntityType(entity_type: []const u8) !void {
+    if (entity_type.len == 0 or std.mem.indexOfScalar(u8, entity_type, 0) != null or
+        !std.unicode.utf8ValidateSlice(entity_type)) return error.InvalidEntityType;
 }
 
-fn decodeI64(bytes: [8]u8) i64 {
-    const be_val = std.mem.bigToNative(u64, std.mem.bytesToValue(u64, &bytes));
-    const unflipped = be_val ^ (@as(u64, 1) << 63);
-    return @bitCast(unflipped);
+fn separator(raw: []const u8) usize {
+    return std.mem.indexOfScalar(u8, raw, 0).?;
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
+fn readU64(bytes: []const u8) u64 {
+    return std.mem.readInt(u64, bytes[0..8], .big);
+}
+
+fn writeU64(bytes: []u8, value: u64) void {
+    std.mem.writeInt(u64, bytes[0..8], value, .big);
+}
+
+fn decodeFloat(ordered: u64) f64 {
+    return @bitCast(if (ordered & sign_bit != 0) ordered ^ sign_bit else ~ordered);
+}
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -205,124 +218,168 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 const expectEqualSlices = std.testing.expectEqualSlices;
 const expectError = std.testing.expectError;
 
-test "encode/decode string roundtrip" {
-    var buf: [512]u8 = undefined;
-    const key = try encodeString(&buf, "author", "Homer");
-    try expectEqualStrings("author", key.entityType());
-    try expectEqual(ValueType.string, key.valueType());
-    try expectEqualStrings("Homer", key.value().string);
+fn expectRoundtrip(value: Value) !void {
+    var buf: [256]u8 = undefined;
+    const encoded = try encode(&buf, "value", value);
+    try expectEqual(try encodedLen("value", value), encoded.raw.len);
+    const decoded = try fromBytes(encoded.raw);
+    try expectEqualStrings("value", decoded.entityType());
+    try expectEqual(value.valueType(), decoded.valueType());
+    try expect(value.eql(decoded.value()));
 }
 
-test "encode/decode u16 roundtrip" {
-    var buf: [512]u8 = undefined;
-    const key = try encode(&buf, "port", .{ .u16_val = 443 });
-    try expectEqual(ValueType.u16_val, key.valueType());
-    try expectEqual(@as(u16, 443), key.value().u16_val);
+test "five primitives round-trip including empty and embedded-zero slices" {
+    for ([_]Value{
+        .{ .boolean = false },                .{ .boolean = true },
+        .{ .integer = std.math.minInt(i64) }, .{ .integer = std.math.maxInt(i64) },
+        .{ .integer = -1 },                   .{ .integer = 0 },
+        .{ .integer = 1 },                    .{ .float = -1.5 },
+        .{ .float = 0 },                      .{ .float = 1.5 },
+        .{ .string = "" },                    .{ .string = "Homer" },
+        .{ .string = "α\x00β" },
+        .{ .bytes = "" },                     .{ .bytes = "\x00\xff\x80" },
+    }) |value| try expectRoundtrip(value);
 }
 
-test "encode/decode i64 roundtrip - negative values" {
-    var buf: [512]u8 = undefined;
-    const key = try encode(&buf, "offset", .{ .i64_val = -42 });
-    try expectEqual(@as(i64, -42), key.value().i64_val);
-}
-
-test "encode/decode ipv4 roundtrip" {
-    var buf: [512]u8 = undefined;
-    const key = try encode(&buf, "host", .{ .ipv4 = 0x0A000001 }); // 10.0.0.1
-    try expectEqual(@as(u32, 0x0A000001), key.value().ipv4);
-}
-
-test "encode/decode uuid roundtrip" {
-    var buf: [512]u8 = undefined;
-    const test_uuid = [16]u8{ 0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00 };
-    const key = try encode(&buf, "guid", .{ .uuid = test_uuid });
-    try expectEqualSlices(u8, &test_uuid, &key.value().uuid);
-}
-
-test "encode/decode bytes roundtrip - with null bytes" {
-    var buf: [512]u8 = undefined;
-    const val_with_null = "abc\x00def";
-    const key = try encode(&buf, "blob", .{ .bytes = val_with_null });
-    try expectEqualSlices(u8, val_with_null, key.value().bytes);
-}
-
-test "string sort order - lexicographic" {
-    var buf_a: [512]u8 = undefined;
-    var buf_b: [512]u8 = undefined;
-    var buf_c: [512]u8 = undefined;
-    const a = try encodeString(&buf_a, "x", "Amy");
-    const b = try encodeString(&buf_b, "x", "Homer");
-    const c = try encodeString(&buf_c, "x", "Jo");
-    // Pure lexicographic: Amy < Homer < Jo (not length-first)
-    try expect(std.mem.order(u8, a.asBytes(), b.asBytes()) == .lt);
-    try expect(std.mem.order(u8, b.asBytes(), c.asBytes()) == .lt);
-}
-
-test "u16 sort order - numeric" {
-    var buf_a: [512]u8 = undefined;
-    var buf_b: [512]u8 = undefined;
-    const a = try encode(&buf_a, "port", .{ .u16_val = 80 });
-    const b = try encode(&buf_b, "port", .{ .u16_val = 443 });
-    try expect(std.mem.order(u8, a.asBytes(), b.asBytes()) == .lt);
-}
-
-test "i64 sort order - MIN < -1 < 0 < 1 < MAX" {
-    var bufs: [5][512]u8 = undefined;
-    const vals = [_]i64{ std.math.minInt(i64), -1, 0, 1, std.math.maxInt(i64) };
-    var keys: [5]EntityKey = undefined;
-    for (vals, 0..) |v, i| {
-        keys[i] = try encode(&bufs[i], "v", .{ .i64_val = v });
-    }
-    for (0..4) |i| {
-        try expect(std.mem.order(u8, keys[i].asBytes(), keys[i + 1].asBytes()) == .lt);
+test "integer encoding preserves signed numeric order at boundaries" {
+    const values = [_]i64{ std.math.minInt(i64), -256, -1, 0, 1, 255, 256, std.math.maxInt(i64) };
+    var bufs: [values.len][32]u8 = undefined;
+    var keys: [values.len]EntityKey = undefined;
+    for (values, 0..) |v, i| keys[i] = try encode(&bufs[i], "number", .{ .integer = v });
+    for (1..values.len) |i| {
+        try expectEqual(std.math.Order.lt, std.mem.order(u8, keys[i - 1].raw, keys[i].raw));
+        try expectEqual(std.math.Order.lt, compareValues(keys[i - 1], keys[i]));
     }
 }
 
-test "ipv4 sort order - network order" {
-    var buf_a: [512]u8 = undefined;
-    var buf_b: [512]u8 = undefined;
-    const a = try encode(&buf_a, "host", .{ .ipv4 = 0x0A000001 }); // 10.0.0.1
-    const b = try encode(&buf_b, "host", .{ .ipv4 = 0xC0A80101 }); // 192.168.1.1
-    try expect(std.mem.order(u8, a.asBytes(), b.asBytes()) == .lt);
+test "float encoding preserves order including subnormals and finite extremes" {
+    const largest: f64 = @bitCast(@as(u64, 0x7fefffffffffffff));
+    const smallest: f64 = @bitCast(@as(u64, 1));
+    const values = [_]f64{ -largest, -1000.5, -1, -smallest, 0, smallest, 1, 1000.5, largest };
+    var bufs: [values.len][32]u8 = undefined;
+    var keys: [values.len]EntityKey = undefined;
+    for (values, 0..) |v, i| {
+        try expectRoundtrip(.{ .float = v });
+        keys[i] = try encode(&bufs[i], "number", .{ .float = v });
+    }
+    for (1..values.len) |i| try expectEqual(std.math.Order.lt, std.mem.order(u8, keys[i - 1].raw, keys[i].raw));
 }
 
-test "entity type grouping - prefix scan friendly" {
-    var buf_a: [512]u8 = undefined;
-    var buf_b: [512]u8 = undefined;
-    var buf_c: [512]u8 = undefined;
-    const a1 = try encodeString(&buf_a, "author", "Zebra");
-    const a2 = try encodeString(&buf_b, "author", "Alpha");
-    const b1 = try encodeString(&buf_c, "book", "Alpha");
-    // All "author" keys sort before all "book" keys
-    try expect(std.mem.order(u8, a1.asBytes(), b1.asBytes()) == .lt);
-    try expect(std.mem.order(u8, a2.asBytes(), b1.asBytes()) == .lt);
-    // Within "author", sorts by value
-    try expect(std.mem.order(u8, a2.asBytes(), a1.asBytes()) == .lt);
+test "negative zero normalizes in values clones and keys" {
+    const negative_zero = Value{ .float = @bitCast(sign_bit) };
+    const normalized = try negative_zero.normalized();
+    try expectEqual(@as(u64, 0), @as(u64, @bitCast(normalized.float)));
+    try expect(negative_zero.eql(.{ .float = 0 }));
+    const cloned = try negative_zero.clone(std.testing.allocator);
+    defer cloned.deinit(std.testing.allocator);
+    try expectEqual(@as(u64, 0), @as(u64, @bitCast(cloned.float)));
+    var negative_buf: [32]u8 = undefined;
+    var positive_buf: [32]u8 = undefined;
+    const negative = try encode(&negative_buf, "v", negative_zero);
+    const positive = try encode(&positive_buf, "v", .{ .float = 0 });
+    try expectEqualSlices(u8, positive.raw, negative.raw);
 }
 
-test "compareValues - string comparison" {
-    var buf_a: [512]u8 = undefined;
-    var buf_b: [512]u8 = undefined;
-    const a = try encodeString(&buf_a, "x", "apple");
-    const b = try encodeString(&buf_b, "x", "banana");
-    try expect(compareValues(a, b) == .lt);
+test "non-finite values are rejected before encoding or cloning" {
+    var buf: [32]u8 = undefined;
+    for ([_]f64{ std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) }) |v| {
+        const value = Value{ .float = v };
+        try expectError(error.NonFiniteFloat, value.validate());
+        try expectError(error.NonFiniteFloat, value.normalized());
+        try expectError(error.NonFiniteFloat, encodedLen("v", value));
+        try expectError(error.NonFiniteFloat, encode(&buf, "v", value));
+        try expectError(error.NonFiniteFloat, value.clone(std.testing.allocator));
+        try expect(!value.eql(value));
+    }
 }
 
-test "compareValues - cross-type returns type tag order" {
-    var buf_a: [512]u8 = undefined;
-    var buf_b: [512]u8 = undefined;
-    const a = try encodeString(&buf_a, "x", "hello");
-    const b = try encode(&buf_b, "x", .{ .u16_val = 42 });
-    // string (0x01) < u16 (0x02)
-    try expect(compareValues(a, b) == .lt);
+test "UTF-8 strings validate while bytes remain arbitrary" {
+    var buf: [32]u8 = undefined;
+    try expectError(error.InvalidUtf8, encodeString(&buf, "v", "\xff"));
+    try expectError(error.InvalidUtf8, Value.normalized(.{ .string = "\xc0\x80" }));
+    try expectError(error.InvalidUtf8, Value.clone(.{ .string = "\xed\xa0\x80" }, std.testing.allocator));
+    try expectRoundtrip(.{ .bytes = "\xc0\x80\xff" });
+    try expectRoundtrip(.{ .string = "\xf0\x9f\x90\x88" });
 }
 
-test "encode rejects entity type containing null byte" {
-    var buf: [512]u8 = undefined;
-    try expectError(error.InvalidEntityType, encodeString(&buf, "auth\x00or", "Homer"));
+test "domain labels must be nonempty UTF-8 without NUL" {
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "", "a\x00b", "\xff" }) |domain| {
+        try expectError(error.InvalidEntityType, encodedLen(domain, .{ .integer = 1 }));
+        try expectError(error.InvalidEntityType, encodeString(&buf, domain, "x"));
+    }
+    const key = try encodeString(&buf, "著者", "Homer");
+    try expectEqualStrings("著者", (try fromBytes(key.raw)).entityType());
 }
 
-test "buffer too small returns error" {
-    var buf: [5]u8 = undefined;
-    try expectError(error.BufferTooSmall, encodeString(&buf, "author", "Homer"));
+test "primitive types and entity domains do not alias" {
+    const values = [_]Value{ .{ .boolean = true }, .{ .integer = 1 }, .{ .float = 1 }, .{ .string = "1" }, .{ .bytes = "1" } };
+    var bufs: [values.len][32]u8 = undefined;
+    var keys: [values.len]EntityKey = undefined;
+    for (values, 0..) |v, i| keys[i] = try encode(&bufs[i], "v", v);
+    for (values, 0..) |v, i| {
+        for (values, 0..) |other, j| {
+            try expectEqual(i == j, v.eql(other));
+            try expectEqual(i == j, std.mem.eql(u8, keys[i].raw, keys[j].raw));
+        }
+        if (i > 0) try expectEqual(std.math.Order.lt, compareValues(keys[i - 1], keys[i]));
+    }
+    var other_buf: [32]u8 = undefined;
+    const other = try encode(&other_buf, "other", values[0]);
+    try expect(!std.mem.eql(u8, keys[0].raw, other.raw));
+    try expectEqual(std.math.Order.eq, compareValues(keys[0], other));
+}
+
+test "slice encodings use byte ordering without normalization" {
+    var a_buf: [64]u8 = undefined;
+    var b_buf: [64]u8 = undefined;
+    const a = try encodeString(&a_buf, "x", "Amy");
+    const b = try encodeString(&b_buf, "x", "Homer");
+    try expectEqual(std.math.Order.lt, std.mem.order(u8, a.raw, b.raw));
+    try expect(!Value.eql(.{ .string = "é" }, .{ .string = "e\xcc\x81" }));
+    const byte_a = try encode(&a_buf, "x", .{ .bytes = "\x00" });
+    const byte_b = try encode(&b_buf, "x", .{ .bytes = "\x00\xff" });
+    try expectEqual(std.math.Order.lt, compareValues(byte_a, byte_b));
+}
+
+test "decoder rejects missing delimiters tags and malformed payloads" {
+    for ([_][]const u8{
+        "",                  "domain",    "domain\x00",                            "\x00\x04x",                                     "\xff\x00\x04x",
+        "x\x00\x00",         "x\x00\x06", "x\x00\xff",                             "x\x00\x01",                                     "x\x00\x01\x02",
+        "x\x00\x01\x00\x00", "x\x00\x02", "x\x00\x02\x00\x00\x00\x00\x00\x00\x00", "x\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00", "x\x00\x03",
+        "x\x00\x04\xff",
+    }) |raw| try expectError(error.InvalidKey, fromBytes(raw));
+}
+
+test "decoder rejects noncanonical zero and non-finite float encodings" {
+    var buf: [11]u8 = undefined;
+    @memcpy(buf[0..3], "x\x00\x03");
+    for ([_]u64{ sign_bit, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000001, 0x7ff0000000000001 }) |bits| {
+        writeU64(buf[3..], if (bits & sign_bit != 0) ~bits else bits ^ sign_bit);
+        try expectError(error.InvalidKey, fromBytes(&buf));
+    }
+}
+
+test "encode respects exact buffer capacity" {
+    var buf: [16]u8 = undefined;
+    const required = try encodedLen("author", .{ .string = "Homer" });
+    try expectError(error.BufferTooSmall, encodeString(buf[0 .. required - 1], "author", "Homer"));
+    const key = try encodeString(buf[0..required], "author", "Homer");
+    try expectEqual(required, key.raw.len);
+}
+
+fn cloneWithAllocator(allocator: std.mem.Allocator, value: Value) !void {
+    const owned = try value.clone(allocator);
+    defer owned.deinit(allocator);
+    try expect(value.eql(owned));
+}
+
+test "clones own slices and clean up through allocation failures" {
+    var input = [_]u8{ 'a', 0, 'b' };
+    const owned = try Value.clone(.{ .string = &input }, std.testing.allocator);
+    defer owned.deinit(std.testing.allocator);
+    input[0] = 'z';
+    try expectEqualSlices(u8, "a\x00b", owned.string);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneWithAllocator, .{Value{ .string = "Homer" }});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneWithAllocator, .{Value{ .bytes = "\x00\xff" }});
 }

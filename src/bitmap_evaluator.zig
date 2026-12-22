@@ -40,6 +40,7 @@ pub const BitmapEvaluator = struct {
     interner: StringInterner,
     relations: RelationMap,
     rules: []const Rule,
+    mapped_domains: std.AutoHashMapUnmanaged(u32, []const u8),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, rules: []const Rule) BitmapEvaluator {
@@ -47,12 +48,16 @@ pub const BitmapEvaluator = struct {
             .interner = StringInterner.init(allocator),
             .relations = .{},
             .rules = rules,
+            .mapped_domains = .{},
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *BitmapEvaluator) void {
         deinitRelations(&self.relations, self.allocator);
+        var domains = self.mapped_domains.valueIterator();
+        while (domains.next()) |domain| self.allocator.free(domain.*);
+        self.mapped_domains.deinit(self.allocator);
         self.interner.deinit();
     }
 
@@ -81,7 +86,8 @@ pub const BitmapEvaluator = struct {
     }
 
     /// Load facts from an external store via @map directives.
-    /// Interns entity IDs as bare strings (not type-prefixed).
+    /// This legacy engine accepts only string-valued arguments. It rejects
+    /// ambiguous names shared by different entity domains instead of erasing identity.
     pub fn loadMappedFacts(
         self: *BitmapEvaluator,
         ff: FactFetcher,
@@ -89,7 +95,7 @@ pub const BitmapEvaluator = struct {
     ) !void {
         for (mappings) |mapping| {
             const arity = mapping.args.len;
-            if (arity == 0 or arity > 2) continue;
+            if (arity == 0 or arity > 2) return error.UnsupportedMappingArity;
 
             const arg_positions = try buildArgPositions(mapping, self.allocator);
             defer self.allocator.free(arg_positions);
@@ -103,19 +109,13 @@ pub const BitmapEvaluator = struct {
             for (facts) |fact| {
                 switch (arity) {
                     1 => {
-                        const id = try self.interner.intern(
-                            fact.entities[arg_positions[0]].id,
-                        );
+                        const id = try self.internMappedEntity(fact.entities[arg_positions[0]]);
                         const rel = try self.ensureRelation(mapping.predicate, 1);
                         try rel.unary.insert(id);
                     },
                     2 => {
-                        const a = try self.interner.intern(
-                            fact.entities[arg_positions[0]].id,
-                        );
-                        const b = try self.interner.intern(
-                            fact.entities[arg_positions[1]].id,
-                        );
+                        const a = try self.internMappedEntity(fact.entities[arg_positions[0]]);
+                        const b = try self.internMappedEntity(fact.entities[arg_positions[1]]);
                         const rel = try self.ensureRelation(mapping.predicate, 2);
                         try rel.binary.insert(a, b);
                     },
@@ -123,6 +123,22 @@ pub const BitmapEvaluator = struct {
                 }
             }
         }
+    }
+
+    fn internMappedEntity(self: *BitmapEvaluator, entity: Entity) !u32 {
+        const text = switch (entity.value) {
+            .string => |value| value,
+            else => return error.UnsupportedMappedValue,
+        };
+        const id = try self.interner.intern(text);
+        if (self.mapped_domains.get(id)) |domain| {
+            if (!std.mem.eql(u8, domain, entity.type)) return error.AmbiguousMappedIdentity;
+        } else {
+            const domain = try self.allocator.dupe(u8, entity.type);
+            errdefer self.allocator.free(domain);
+            try self.mapped_domains.put(self.allocator, id, domain);
+        }
+        return id;
     }
 
     /// Run stratified semi-naive fixpoint evaluation.
@@ -492,7 +508,7 @@ pub const BitmapEvaluator = struct {
             false;
 
         // Buffer results to avoid pointer invalidation during insertion
-        var new_tuples = std.ArrayListUnmanaged([2]u32){};
+        var new_tuples = std.ArrayListUnmanaged([2]u32).empty;
         defer new_tuples.deinit(self.allocator);
 
         // Temporary variable bindings for negation checking
@@ -700,7 +716,7 @@ pub const BitmapEvaluator = struct {
         const head_arity = rule.head.terms.len;
 
         // Buffer results to avoid pointer invalidation
-        var new_tuples = std.ArrayListUnmanaged([2]u32){};
+        var new_tuples = std.ArrayListUnmanaged([2]u32).empty;
         defer new_tuples.deinit(self.allocator);
 
         // Temporary variable bindings for negation checking
@@ -947,7 +963,7 @@ pub const BitmapEvaluator = struct {
     // =========================================================================
 
     fn queryBinary(self: *BitmapEvaluator, pattern: Atom, rel: *BinaryRelation) ![]Binding {
-        var results = std.ArrayListUnmanaged(Binding){};
+        var results = std.ArrayListUnmanaged(Binding).empty;
         errdefer {
             for (results.items) |*b| b.deinit();
             results.deinit(self.allocator);
@@ -1016,7 +1032,7 @@ pub const BitmapEvaluator = struct {
     }
 
     fn queryUnary(self: *BitmapEvaluator, pattern: Atom, rel: *UnaryRelation) ![]Binding {
-        var results = std.ArrayListUnmanaged(Binding){};
+        var results = std.ArrayListUnmanaged(Binding).empty;
         errdefer {
             for (results.items) |*b| b.deinit();
             results.deinit(self.allocator);
@@ -1254,9 +1270,9 @@ test "bitmap eval: loadMappedFacts from mock fetcher" {
 
     // Set up mock: wrote(Author, Book) = [rel:wrote, author:$A, book:$B]
     var mock_entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "author", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     var mock_facts = [_]Fact{
         .{ .id = 1, .entities = &mock_entities, .source = null },
@@ -1284,7 +1300,7 @@ test "bitmap eval: loadMappedFacts from mock fetcher" {
     try eval.loadMappedFacts(mock.fetcher(), &mappings);
 
     // Query: wrote("Homer", Book) should return Iliad
-    // Key: bare "Homer" from entity.id matches bare "Homer" in query constant
+    // Key: bare "Homer" from entity.value.string matches bare "Homer" in query constant
     var q_terms = [_]Term{ .{ .constant = "Homer" }, .{ .variable = "Book" } };
     const results = try eval.query(.{ .predicate = "wrote", .terms = &q_terms });
     defer eval.freeQueryResults(results);

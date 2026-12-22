@@ -2,44 +2,54 @@ const std = @import("std");
 const kb = @import("kb");
 const FactStore = kb.FactStore;
 const Entity = kb.Entity;
+const value_json = kb.value_json;
 
 const default_store_name = ".kb";
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2) {
-        try printUsage();
+        try printUsage(io);
         return;
     }
 
     const command = args[1];
 
+    runCommand(allocator, io, command, args[2..]) catch |err| {
+        reportError(err);
+        std.process.exit(1);
+    };
+}
+
+fn runCommand(allocator: std.mem.Allocator, io: std.Io, command: []const u8, args: []const []const u8) !void {
     if (std.mem.eql(u8, command, "get")) {
-        cmdGet(allocator, args[2..]) catch |err| {
-            std.debug.print("error: {}\n", .{err});
-            std.process.exit(1);
-        };
+        try cmdGet(allocator, io, args);
     } else if (std.mem.eql(u8, command, "ingest")) {
-        try cmdIngest(allocator, args[2..]);
+        try cmdIngest(allocator, io, args);
     } else if (std.mem.eql(u8, command, "datalog")) {
-        try cmdDatalog(allocator, args[2..]);
+        try cmdDatalog(allocator, io, args);
     } else if (std.mem.eql(u8, command, "help")) {
-        try printUsage();
+        try printUsage(io);
     } else {
-        std.debug.print("Unknown command: {s}\n", .{command});
-        try printUsage();
+        try printUsage(io);
+        return error.UnknownCommand;
     }
 }
 
-fn printUsage() !void {
+fn reportError(err: anyerror) void {
+    switch (err) {
+        error.UnsupportedStorageVersion => std.debug.print("error: incompatible database format. Re-ingest the source data into a new .kb directory; the existing database has not been migrated.\n", .{}),
+        error.UnsupportedMappedValue => std.debug.print("error: this Datalog adapter supports string values only; typed values require the upcoming typed query interface.\n", .{}),
+        else => std.debug.print("error: {}\n", .{err}),
+    }
+}
+
+fn printUsage(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
     try stdout.writeAll(
         \\kb - hypergraph knowledge base
@@ -47,7 +57,8 @@ fn printUsage() !void {
         \\Usage: kb <command> [args]
         \\
         \\Commands:
-        \\  get [path]         Query the fact store
+        \\  get [path]         Query string entities or list a domain
+        \\  get --value <domain> <JSON>  Query a tagged value
         \\  ingest <file>      Read JSON facts from file
         \\  datalog <file>     Run Datalog rules against hypergraph
         \\  help               Show this message
@@ -56,19 +67,20 @@ fn printUsage() !void {
     try stdout.flush();
 }
 
-fn cmdGet(allocator: std.mem.Allocator, args: []const []const u8) !void {
+fn cmdGet(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     // Build absolute path to store
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = try std.process.getCwd(&cwd_buf);
+    const cwd_len = try std.process.currentPath(io, &cwd_buf);
+    const cwd = cwd_buf[0..cwd_len];
     const store_path = try std.fs.path.joinZ(allocator, &.{ cwd, default_store_name });
     defer allocator.free(store_path);
 
     // Open the store
-    var store = try FactStore.open(allocator, .{ .path = store_path });
+    var store = try FactStore.open(allocator, io, .{ .path = store_path });
     defer store.close();
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     // No path: list entity types
@@ -78,9 +90,19 @@ fn cmdGet(allocator: std.mem.Allocator, args: []const []const u8) !void {
         return;
     }
 
+    if (std.mem.eql(u8, args[0], "--value")) {
+        if (args.len != 3) return error.InvalidArguments;
+        const value = try value_json.parseText(allocator, args[2]);
+        defer value.deinit(allocator);
+        try listCooccurring(&store, allocator, stdout, &.{.{ .type = args[1], .value = value }}, null);
+        try stdout.flush();
+        return;
+    }
+    if (args.len != 1) return error.InvalidArguments;
+
     // Parse path into entity filters
     const path = args[0];
-    var filters: std.ArrayList(Entity) = .{};
+    var filters: std.ArrayList(Entity) = .empty;
     defer filters.deinit(allocator);
 
     // Check if path ends with / (list entities of a type)
@@ -124,7 +146,7 @@ fn cmdGet(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
         }
 
-        try filters.append(allocator, .{ .type = entity_type, .id = entity_id });
+        try filters.append(allocator, .{ .type = entity_type, .value = .{ .string = entity_id } });
     }
 
     if (filters.items.len == 0) {
@@ -160,7 +182,7 @@ fn listEntityTypes(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
         // Count entities of this type
         const entities = try store.listEntities(entity_type, allocator);
         defer {
-            for (entities) |e| allocator.free(e);
+            for (entities) |e| e.deinit(allocator);
             allocator.free(entities);
         }
 
@@ -171,12 +193,13 @@ fn listEntityTypes(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
 fn listEntitiesOfType(store: *FactStore, allocator: std.mem.Allocator, writer: anytype, entity_type: []const u8) !void {
     const entities = try store.listEntities(entity_type, allocator);
     defer {
-        for (entities) |e| allocator.free(e);
+        for (entities) |e| e.deinit(allocator);
         allocator.free(entities);
     }
 
-    for (entities) |entity_id| {
-        try writer.print("{s}\n", .{entity_id});
+    for (entities) |value| {
+        try value_json.write(value, writer);
+        try writer.writeByte('\n');
     }
 }
 
@@ -196,7 +219,8 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
         std.mem.sort(u64, fact_ids, {}, std.sort.asc(u64));
         std.mem.sort(u64, other_ids, {}, std.sort.asc(u64));
 
-        var intersected: std.ArrayList(u64) = .{};
+        var intersected: std.ArrayList(u64) = .empty;
+        defer intersected.deinit(allocator);
         var i: usize = 0;
         var j: usize = 0;
         while (i < fact_ids.len and j < other_ids.len) {
@@ -211,8 +235,9 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
             }
         }
 
+        const next_ids = try intersected.toOwnedSlice(allocator);
         allocator.free(fact_ids);
-        fact_ids = try intersected.toOwnedSlice(allocator);
+        fact_ids = next_ids;
     }
 
     if (fact_ids.len == 0) {
@@ -245,7 +270,7 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
             // Skip entities that are in our filter (don't show what we searched for)
             var is_filter = false;
             for (filters) |f| {
-                if (std.mem.eql(u8, f.type, entity.type) and std.mem.eql(u8, f.id, entity.id)) {
+                if (f.eql(entity)) {
                     is_filter = true;
                     break;
                 }
@@ -259,15 +284,21 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
 
             // Add to grouped results
             const type_key = try allocator.dupe(u8, entity.type);
-            const gop = try by_type.getOrPut(type_key);
+            const gop = by_type.getOrPut(type_key) catch |err| {
+                allocator.free(type_key);
+                return err;
+            };
             if (!gop.found_existing) {
                 gop.value_ptr.* = std.StringHashMap(void).init(allocator);
             } else {
                 allocator.free(type_key);
             }
 
-            const id_key = try allocator.dupe(u8, entity.id);
-            const id_gop = try gop.value_ptr.getOrPut(id_key);
+            const id_key = try entity.toKey(allocator);
+            const id_gop = gop.value_ptr.getOrPut(id_key) catch |err| {
+                allocator.free(id_key);
+                return err;
+            };
             if (id_gop.found_existing) {
                 allocator.free(id_key);
             }
@@ -281,7 +312,7 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
         const id_set = entry.value_ptr.*;
 
         // Collect IDs into a list for display
-        var ids: std.ArrayList([]const u8) = .{};
+        var ids: std.ArrayList([]const u8) = .empty;
         defer ids.deinit(allocator);
 
         var id_iter = id_set.keyIterator();
@@ -299,14 +330,17 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
         // If projecting, just list values (no type prefix)
         if (project_type != null) {
             for (ids.items) |id| {
-                try writer.print("{s}\n", .{id});
+                const key = try kb.entity_key.fromBytes(id);
+                try value_json.write(key.value(), writer);
+                try writer.writeByte('\n');
             }
         } else {
             // Print: type/    id1, id2, id3
             try writer.print("{s}/\t\t", .{entity_type});
             for (ids.items, 0..) |id, i| {
                 if (i > 0) try writer.print(", ", .{});
-                try writer.print("{s}", .{id});
+                const key = try kb.entity_key.fromBytes(id);
+                try value_json.write(key.value(), writer);
             }
             try writer.print("\n", .{});
         }
@@ -317,82 +351,50 @@ fn listCooccurring(store: *FactStore, allocator: std.mem.Allocator, writer: anyt
     }
 }
 
-fn cmdIngest(allocator: std.mem.Allocator, args: []const []const u8) !void {
+fn cmdIngest(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     const batch_size: usize = 50_000;
+    if (args.len != 1) return error.InvalidArguments;
 
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = try std.process.getCwd(&cwd_buf);
+    const cwd_len = try std.process.currentPath(io, &cwd_buf);
+    const cwd = cwd_buf[0..cwd_len];
     const store_path = try std.fs.path.joinZ(allocator, &.{ cwd, default_store_name });
     defer allocator.free(store_path);
 
     // Use no_sync for bulk ingest - much faster, safe since data can be re-ingested
-    var store = try FactStore.open(allocator, .{ .path = store_path, .no_sync = true });
+    var store = try FactStore.open(allocator, io, .{ .path = store_path, .no_sync = true });
     defer store.close();
 
-    if (args.len == 0) {
-        std.debug.print("Usage: kb ingest <file.jsonl>\n", .{});
-        return;
-    }
-
     // Read entire file - memory mapped by OS, efficient for large files
-    const content = try std.fs.cwd().readFileAlloc(allocator, args[0], std.math.maxInt(usize));
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, args[0], allocator, .unlimited);
     defer allocator.free(content);
 
     // Arena for current batch - reset after each flush
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var batch: std.ArrayList(FactStore.FactInput) = .{};
+    var batch: std.ArrayList(FactStore.FactInput) = .empty;
     var total: usize = 0;
     var line_num: usize = 0;
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
         line_num += 1;
-        if (line.len == 0) continue;
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
 
         const arena_alloc = arena.allocator();
 
-        // Parse JSON line
-        const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, line, .{}) catch |err| {
+        // Preserve numeric tokens so i64 values never pass through f64.
+        const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, line, .{ .parse_numbers = false }) catch |err| {
             std.debug.print("JSON parse error on line {}: {}\n", .{ line_num, err });
-            continue;
+            return err;
+        };
+        const input = parseFactInput(arena_alloc, parsed.value) catch |err| {
+            std.debug.print("Invalid fact on line {}: {}\n", .{ line_num, err });
+            return err;
         };
 
-        const root = parsed.value;
-        if (root != .object) continue;
-
-        const edges_val = root.object.get("edges") orelse continue;
-        if (edges_val != .array) continue;
-
-        var entities: std.ArrayList(Entity) = .{};
-
-        for (edges_val.array.items) |edge| {
-            if (edge != .array) continue;
-            if (edge.array.items.len < 2) continue;
-
-            const type_val = edge.array.items[0];
-            const id_val = edge.array.items[1];
-
-            if (type_val != .string or id_val != .string) continue;
-
-            try entities.append(arena_alloc, .{
-                .type = type_val.string,
-                .id = id_val.string,
-            });
-        }
-
-        if (entities.items.len == 0) continue;
-
-        const source: ?[]const u8 = if (root.object.get("source")) |s|
-            if (s == .string) s.string else null
-        else
-            null;
-
-        try batch.append(arena_alloc, .{
-            .entities = entities.items,
-            .source = source,
-        });
+        try batch.append(arena_alloc, input);
 
         // Flush batch when full
         if (batch.items.len >= batch_size) {
@@ -403,7 +405,7 @@ fn cmdIngest(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
             // Reset arena and batch for next chunk
             _ = arena.reset(.retain_capacity);
-            batch = .{};
+            batch = .empty;
         }
     }
 
@@ -417,6 +419,29 @@ fn cmdIngest(allocator: std.mem.Allocator, args: []const []const u8) !void {
     std.debug.print("Ingested {} facts\n", .{total});
 }
 
+/// The batch arena owns the parsed JSON and every returned entity.
+fn parseFactInput(allocator: std.mem.Allocator, root: std.json.Value) !FactStore.FactInput {
+    if (root != .object) return error.InvalidFact;
+    const edges = root.object.get("edges") orelse return error.MissingEdges;
+    if (edges != .array or edges.array.items.len == 0) return error.InvalidEdges;
+    var entities: std.ArrayList(Entity) = .empty;
+    errdefer {
+        for (entities.items) |entity| entity.deinit(allocator);
+        entities.deinit(allocator);
+    }
+    for (edges.array.items) |edge| {
+        const entity = try value_json.parseEntity(allocator, edge);
+        errdefer entity.deinit(allocator);
+        try entities.append(allocator, entity);
+    }
+    const source: ?[]const u8 = if (root.object.get("source")) |source| switch (source) {
+        .string => |text| text,
+        .null => null,
+        else => return error.InvalidSource,
+    } else null;
+    return .{ .entities = try entities.toOwnedSlice(allocator), .source = source };
+}
+
 /// Accumulated parse results from a file and all its includes
 const AccumulatedParse = struct {
     rules: std.ArrayList(kb.datalog.Rule),
@@ -428,11 +453,11 @@ const AccumulatedParse = struct {
 
     fn init(allocator: std.mem.Allocator) AccumulatedParse {
         return .{
-            .rules = .{},
-            .queries = .{},
-            .mappings = .{},
-            .parsers = .{},
-            .file_contents = .{},
+            .rules = .empty,
+            .queries = .empty,
+            .mappings = .empty,
+            .parsers = .empty,
+            .file_contents = .empty,
             .allocator = allocator,
         };
     }
@@ -457,12 +482,13 @@ const AccumulatedParse = struct {
 /// Parse a Datalog file and recursively process @include directives
 fn parseDatalogWithIncludes(
     allocator: std.mem.Allocator,
+    io: std.Io,
     file_path: []const u8,
     visited: *std.StringHashMap(void),
     result: *AccumulatedParse,
 ) !void {
     // Resolve to absolute path for cycle detection
-    const abs_path = try std.fs.cwd().realpathAlloc(allocator, file_path);
+    const abs_path = try std.Io.Dir.cwd().realPathFileAlloc(io, file_path, allocator);
     defer allocator.free(abs_path);
 
     // Check for cycles
@@ -472,7 +498,7 @@ fn parseDatalogWithIncludes(
     try visited.put(try allocator.dupe(u8, abs_path), {});
 
     // Read file content (keep it alive - parser references it)
-    const content = std.fs.cwd().readFileAlloc(allocator, file_path, 1024 * 1024) catch |err| {
+    const content = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(1024 * 1024)) catch |err| {
         std.debug.print("Error reading {s}: {}\n", .{ file_path, err });
         return err;
     };
@@ -484,7 +510,7 @@ fn parseDatalogWithIncludes(
     const parsed = parser.parseProgram() catch |err| {
         std.debug.print("Parse error in {s}: {}\n", .{ file_path, err });
         var stderr_buf: [4096]u8 = undefined;
-        var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+        var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
         parser.formatError(&stderr_writer.interface) catch {};
         stderr_writer.interface.flush() catch {};
         parser.deinit();
@@ -503,7 +529,7 @@ fn parseDatalogWithIncludes(
     for (parsed.includes) |include_path| {
         const resolved = try std.fs.path.join(allocator, &.{ dir, include_path });
         defer allocator.free(resolved);
-        try parseDatalogWithIncludes(allocator, resolved, visited, result);
+        try parseDatalogWithIncludes(allocator, io, resolved, visited, result);
     }
 
     // Add rules, queries, mappings from this file
@@ -512,7 +538,7 @@ fn parseDatalogWithIncludes(
     try result.mappings.appendSlice(allocator, parsed.mappings);
 }
 
-fn cmdDatalog(allocator: std.mem.Allocator, args: []const []const u8) !void {
+fn cmdDatalog(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     const BitmapEvaluator = kb.bitmap_evaluator.BitmapEvaluator;
     const HypergraphFetcher = kb.fact_fetcher.HypergraphFetcher;
 
@@ -551,9 +577,9 @@ fn cmdDatalog(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var accumulated = AccumulatedParse.init(allocator);
     defer accumulated.deinit();
 
-    parseDatalogWithIncludes(allocator, args[file_idx], &visited, &accumulated) catch |err| {
+    parseDatalogWithIncludes(allocator, io, args[file_idx], &visited, &accumulated) catch |err| {
         std.debug.print("Failed to parse: {}\n", .{err});
-        return;
+        return err;
     };
 
     std.debug.print("Parsed {} rules, {} mappings, {} queries\n", .{
@@ -570,15 +596,12 @@ fn cmdDatalog(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (accumulated.mappings.items.len > 0) {
         // Build absolute path to store
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = try std.process.getCwd(&cwd_buf);
+        const cwd_len = try std.process.currentPath(io, &cwd_buf);
+        const cwd = cwd_buf[0..cwd_len];
         const store_path = try std.fs.path.joinZ(allocator, &.{ cwd, default_store_name });
         defer allocator.free(store_path);
 
-        var store = FactStore.open(allocator, .{ .path = store_path }) catch {
-            std.debug.print("Error: @map directives require a fact store (.kb directory)\n", .{});
-            std.debug.print("Run 'kb ingest <file>' first to create the store.\n", .{});
-            return;
-        };
+        var store = try FactStore.open(allocator, io, .{ .path = store_path });
         defer store.close();
 
         var hg_fetcher = HypergraphFetcher.init(&store);
@@ -592,7 +615,7 @@ fn cmdDatalog(allocator: std.mem.Allocator, args: []const []const u8) !void {
     try eval.addGroundFacts(accumulated.rules.items);
 
     // Run evaluation
-    var timer = try std.time.Timer.start();
+    const started = std.Io.Timestamp.now(io, .awake);
     eval.evaluate() catch |err| {
         if (err == error.UnstratifiableProgram or err == error.UnsafeNegation) {
             // Error message already printed by stratify module
@@ -600,7 +623,7 @@ fn cmdDatalog(allocator: std.mem.Allocator, args: []const []const u8) !void {
         }
         return err;
     };
-    const elapsed_ns = timer.read();
+    const elapsed_ns = started.untilNow(io, .awake).toNanoseconds();
 
     if (profile_enabled) {
         std.debug.print("Relations: {}\n", .{eval.relations.count()});

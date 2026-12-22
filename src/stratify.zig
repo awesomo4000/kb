@@ -50,7 +50,7 @@ fn buildDepGraph(rules: []const Rule, allocator: Allocator) !DepGraph {
 fn getOrCreateNode(graph: *DepGraph, name: []const u8, allocator: Allocator) !*EdgeList {
     const gop = try graph.getOrPut(allocator, name);
     if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
+        gop.value_ptr.* = .empty;
     }
     return gop.value_ptr;
 }
@@ -78,10 +78,10 @@ fn tarjanSCC(
     var state_map = std.StringHashMapUnmanaged(TarjanState){};
     defer state_map.deinit(allocator);
 
-    var stack = std.ArrayListUnmanaged([]const u8){};
+    var stack = std.ArrayListUnmanaged([]const u8).empty;
     defer stack.deinit(allocator);
 
-    var sccs = std.ArrayListUnmanaged([]const []const u8){};
+    var sccs = std.ArrayListUnmanaged([]const []const u8).empty;
     errdefer {
         for (sccs.items) |scc| allocator.free(scc);
         sccs.deinit(allocator);
@@ -158,7 +158,7 @@ fn strongconnect(
     // If v is a root node, pop the SCC
     const v_final = state_map.get(v).?;
     if (v_final.lowlink == v_final.index) {
-        var scc = std.ArrayListUnmanaged([]const u8){};
+        var scc = std.ArrayListUnmanaged([]const u8).empty;
         while (stack.items.len > 0) {
             const w = stack.pop().?;
             state_map.getPtr(w).?.on_stack = false;
@@ -260,13 +260,13 @@ pub fn validateSafety(rules: []const Rule) StratificationError!void {
 /// Print a rule to stderr, indented with two spaces.
 fn printRule(rule: Rule) void {
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const writer = fbs.writer();
+    var fbs = std.Io.Writer.fixed(&buf);
+    const writer = &fbs;
     writer.print("{f}", .{rule}) catch {
         std.debug.print("  <rule too long to display>\n", .{});
         return;
     };
-    std.debug.print("  {s}\n", .{fbs.getWritten()});
+    std.debug.print("  {s}\n", .{fbs.buffered()});
 }
 
 /// Stratify rules for semi-naive evaluation with negation.
@@ -274,7 +274,7 @@ fn printRule(rule: Rule) void {
 /// Ground facts (empty body) are excluded from strata.
 pub fn stratify(rules: []const Rule, allocator: Allocator) StratificationError![]Stratum {
     // Collect non-ground rules
-    var non_ground = std.ArrayListUnmanaged(Rule){};
+    var non_ground = std.ArrayListUnmanaged(Rule).empty;
     defer non_ground.deinit(allocator);
     for (rules) |rule| {
         if (rule.body.len > 0) {
@@ -395,7 +395,7 @@ pub fn stratify(rules: []const Rule, allocator: Allocator) StratificationError![
         for (rule_buckets) |*b| b.deinit(allocator);
         allocator.free(rule_buckets);
     }
-    for (rule_buckets) |*b| b.* = .{};
+    for (rule_buckets) |*b| b.* = .empty;
 
     for (non_ground.items) |rule| {
         const head_scc = scc_of.get(rule.head.predicate) orelse continue;

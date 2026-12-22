@@ -170,7 +170,8 @@ pub fn persistRelations(
     allocator: std.mem.Allocator,
 ) !void {
     const txn = try env.transaction(.{ .mode = .ReadWrite });
-    errdefer txn.abort();
+    var txn_live = true;
+    defer if (txn_live) txn.abort();
 
     const bm_db = try txn.database("bitmaps", .{ .create = true });
 
@@ -200,6 +201,7 @@ pub fn persistRelations(
         }
     }
 
+    txn_live = false; // Commit consumes the transaction even on failure.
     try txn.commit();
 }
 

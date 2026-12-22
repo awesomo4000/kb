@@ -30,7 +30,7 @@ pub fn ingest(
     for (mappings) |mapping| {
         // 1. Determine relation arity
         const arity = mapping.args.len;
-        if (arity == 0 or arity > 2) continue; // skip unsupported arities
+        if (arity == 0 or arity > 2) return error.UnsupportedMappingArity;
 
         // 2. Build arg -> pattern position lookup
         const arg_positions = try buildArgPositions(mapping, allocator);
@@ -60,12 +60,12 @@ pub fn ingest(
         for (facts) |fact| {
             switch (arity) {
                 1 => {
-                    const id = try internEntity(interner, fact.entities[arg_positions[0]]);
+                    const id = try internEntity(interner, fact.entities[arg_positions[0]], allocator);
                     try rel_gop.value_ptr.unary.insert(id);
                 },
                 2 => {
-                    const a = try internEntity(interner, fact.entities[arg_positions[0]]);
-                    const b = try internEntity(interner, fact.entities[arg_positions[1]]);
+                    const a = try internEntity(interner, fact.entities[arg_positions[0]], allocator);
+                    const b = try internEntity(interner, fact.entities[arg_positions[1]], allocator);
                     try rel_gop.value_ptr.binary.insert(a, b);
                 },
                 else => unreachable,
@@ -99,10 +99,10 @@ pub fn buildArgPositions(mapping: Mapping, allocator: std.mem.Allocator) ![]usiz
 }
 
 /// Intern an entity using the entity_key encoding.
-fn internEntity(interner: *StringInterner, entity: Entity) !u32 {
-    var buf: [512]u8 = undefined;
-    const key = try entity_key.encodeString(&buf, entity.type, entity.id);
-    return interner.intern(key.asBytes());
+fn internEntity(interner: *StringInterner, entity: Entity, allocator: std.mem.Allocator) !u32 {
+    const key = try entity.toKey(allocator);
+    defer allocator.free(key);
+    return interner.intern(key);
 }
 
 // =============================================================================
@@ -184,18 +184,19 @@ test "buildArgPositions maps args to pattern positions" {
     try std.testing.expectEqual(@as(usize, 2), positions[1]); // B at pattern pos 2
 }
 
-test "internEntity uses type-null-id format" {
+test "internEntity uses typed identity encoding" {
+    const allocator = std.testing.allocator;
     var interner = StringInterner.init(std.testing.allocator);
     defer interner.deinit();
 
-    const id = try internEntity(&interner, Entity{ .type = "author", .id = "Homer" });
+    const id = try internEntity(&interner, Entity{ .type = "author", .value = .{ .string = "Homer" } }, allocator);
     const resolved = interner.resolve(id);
     const decoded = try entity_key.fromBytes(resolved);
     try std.testing.expectEqualStrings("author", decoded.entityType());
     try std.testing.expectEqualStrings("Homer", decoded.value().string);
 
     // Different type, same id -> different intern ID
-    const id2 = try internEntity(&interner, Entity{ .type = "book", .id = "Homer" });
+    const id2 = try internEntity(&interner, Entity{ .type = "book", .value = .{ .string = "Homer" } }, allocator);
     try std.testing.expect(id != id2);
     const decoded2 = try entity_key.fromBytes(interner.resolve(id2));
     try std.testing.expectEqualStrings("book", decoded2.entityType());
@@ -207,14 +208,14 @@ test "ingest builds binary relation from mock facts" {
 
     // Set up mock with influenced-by facts
     var mock_entities_1 = [_]Entity{
-        .{ .type = "rel", .id = "influenced-by" },
-        .{ .type = "author", .id = "Virgil" },
-        .{ .type = "author", .id = "Homer" },
+        .{ .type = "rel", .value = .{ .string = "influenced-by" } },
+        .{ .type = "author", .value = .{ .string = "Virgil" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
     };
     var mock_entities_2 = [_]Entity{
-        .{ .type = "rel", .id = "influenced-by" },
-        .{ .type = "author", .id = "Dante" },
-        .{ .type = "author", .id = "Virgil" },
+        .{ .type = "rel", .value = .{ .string = "influenced-by" } },
+        .{ .type = "author", .value = .{ .string = "Dante" } },
+        .{ .type = "author", .value = .{ .string = "Virgil" } },
     };
     var mock_facts = [_]Fact{
         .{ .id = 1, .entities = &mock_entities_1, .source = null },
@@ -272,14 +273,14 @@ test "ingest handles multiple mappings" {
 
     // Two different relations
     var infl_entities = [_]Entity{
-        .{ .type = "rel", .id = "influenced-by" },
-        .{ .type = "author", .id = "Virgil" },
-        .{ .type = "author", .id = "Homer" },
+        .{ .type = "rel", .value = .{ .string = "influenced-by" } },
+        .{ .type = "author", .value = .{ .string = "Virgil" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
     };
     var wrote_entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "author", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
 
     var infl_facts = [_]Fact{
@@ -371,9 +372,9 @@ test "full ingest-persist-load roundtrip" {
     // Ingest and persist
     {
         var mock_entities = [_]Entity{
-            .{ .type = "rel", .id = "wrote" },
-            .{ .type = "author", .id = "Homer" },
-            .{ .type = "book", .id = "Iliad" },
+            .{ .type = "rel", .value = .{ .string = "wrote" } },
+            .{ .type = "author", .value = .{ .string = "Homer" } },
+            .{ .type = "book", .value = .{ .string = "Iliad" } },
         };
         var mock_facts = [_]Fact{
             .{ .id = 1, .entities = &mock_entities, .source = null },
@@ -430,9 +431,9 @@ test "ingest deduplicates via bitmap set semantics" {
 
     // Same fact twice
     var entities = [_]Entity{
-        .{ .type = "rel", .id = "wrote" },
-        .{ .type = "author", .id = "Homer" },
-        .{ .type = "book", .id = "Iliad" },
+        .{ .type = "rel", .value = .{ .string = "wrote" } },
+        .{ .type = "author", .value = .{ .string = "Homer" } },
+        .{ .type = "book", .value = .{ .string = "Iliad" } },
     };
     var facts = [_]Fact{
         .{ .id = 1, .entities = &entities, .source = null },
@@ -466,4 +467,19 @@ test "ingest deduplicates via bitmap set semantics" {
     // Should still be 1 tuple -- bitmap insert is idempotent
     var bin = &relations.getPtr("wrote").?.binary;
     try std.testing.expectEqual(@as(u64, 1), bin.tupleCount());
+}
+
+test "bitmap ingest identities retain primitive tags and normalize float zero" {
+    const allocator = std.testing.allocator;
+    var interner = StringInterner.init(allocator);
+    defer interner.deinit();
+    const integer = try internEntity(&interner, .{ .type = "value", .value = .{ .integer = 1 } }, allocator);
+    const float = try internEntity(&interner, .{ .type = "value", .value = .{ .float = 1.0 } }, allocator);
+    const string = try internEntity(&interner, .{ .type = "value", .value = .{ .string = "1" } }, allocator);
+    const bytes = try internEntity(&interner, .{ .type = "value", .value = .{ .bytes = "1" } }, allocator);
+    try std.testing.expect(integer != float and integer != string and integer != bytes);
+    try std.testing.expect(float != string and float != bytes and string != bytes);
+    const positive_zero = try internEntity(&interner, .{ .type = "value", .value = .{ .float = 0.0 } }, allocator);
+    const negative_zero = try internEntity(&interner, .{ .type = "value", .value = .{ .float = -0.0 } }, allocator);
+    try std.testing.expectEqual(positive_zero, negative_zero);
 }

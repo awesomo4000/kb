@@ -4,7 +4,11 @@ const kb = @import("kb");
 const StringInterner = kb.StringInterner;
 
 fn getTempPath(allocator: std.mem.Allocator) ![:0]const u8 {
-    const random = std.crypto.random.int(u64);
+    const random = blk: {
+        var value: u64 = undefined;
+        std.testing.io.random(std.mem.asBytes(&value));
+        break :blk value;
+    };
     const path = try std.fmt.allocPrint(allocator, "/tmp/kb-interner-test-{x}", .{random});
     const path_z = try allocator.realloc(path, path.len + 1);
     path_z[path.len] = 0;
@@ -12,7 +16,7 @@ fn getTempPath(allocator: std.mem.Allocator) ![:0]const u8 {
 }
 
 fn createTempLmdbEnv(path: [:0]const u8) !lmdb.Environment {
-    std.fs.makeDirAbsolute(path) catch |err| switch (err) {
+    std.Io.Dir.createDirAbsolute(std.testing.io, path, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -25,7 +29,7 @@ test "persist and load roundtrip" {
     const allocator = std.testing.allocator;
     const path = try getTempPath(allocator);
     defer allocator.free(path);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
 
     var env = try createTempLmdbEnv(path);
     defer env.deinit();
@@ -66,7 +70,7 @@ test "persist and load empty interner" {
     const allocator = std.testing.allocator;
     const path = try getTempPath(allocator);
     defer allocator.free(path);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
 
     var env = try createTempLmdbEnv(path);
     defer env.deinit();
@@ -88,7 +92,7 @@ test "load from fresh database returns empty interner" {
     const allocator = std.testing.allocator;
     const path = try getTempPath(allocator);
     defer allocator.free(path);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
 
     var env = try createTempLmdbEnv(path);
     defer env.deinit();

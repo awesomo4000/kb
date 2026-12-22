@@ -1,161 +1,155 @@
 const std = @import("std");
 const entity_key_mod = @import("entity_key.zig");
+pub const Value = entity_key_mod.Value;
 
-/// An entity is a typed value: "host:10.2.3.12", "port:8080", etc.
+/// Domain-aware identity. Slices are borrowed unless returned by clone/deserialization.
 pub const Entity = struct {
     type: []const u8,
-    id: []const u8,
+    value: Value,
+
+    pub fn string(domain: []const u8, text: []const u8) Entity {
+        return .{ .type = domain, .value = .{ .string = text } };
+    }
 
     pub fn eql(self: Entity, other: Entity) bool {
-        return std.mem.eql(u8, self.type, other.type) and std.mem.eql(u8, self.id, other.id);
+        return std.mem.eql(u8, self.type, other.type) and self.value.eql(other.value);
     }
 
-    /// Create encoded entity key for indexing. Caller owns returned slice.
     pub fn toKey(self: Entity, allocator: std.mem.Allocator) ![]u8 {
-        var buf: [512]u8 = undefined;
-        const ek = try entity_key_mod.encodeString(&buf, self.type, self.id);
-        return allocator.dupe(u8, ek.asBytes());
+        const buf = try allocator.alloc(u8, try entity_key_mod.encodedLen(self.type, self.value));
+        errdefer allocator.free(buf);
+        _ = try self.toKeyBuf(buf);
+        return buf;
     }
 
-    /// Encode entity key into the provided buffer (no allocation).
     pub fn toKeyBuf(self: Entity, buf: []u8) !entity_key_mod.EntityKey {
-        return entity_key_mod.encodeString(buf, self.type, self.id);
+        return entity_key_mod.encode(buf, self.type, self.value);
+    }
+
+    pub fn clone(self: Entity, allocator: std.mem.Allocator) !Entity {
+        _ = try entity_key_mod.encodedLen(self.type, self.value);
+        const domain = try allocator.dupe(u8, self.type);
+        errdefer allocator.free(domain);
+        return .{ .type = domain, .value = try self.value.clone(allocator) };
+    }
+
+    /// Only for owned entities returned by clone/deserialization.
+    pub fn deinit(self: Entity, allocator: std.mem.Allocator) void {
+        allocator.free(self.type);
+        self.value.deinit(allocator);
     }
 };
 
-/// A fact is a hyperedge connecting multiple entities.
-/// Facts are immutable and append-only.
+/// An immutable, ordered hyperedge. Repeated participants are preserved.
 pub const Fact = struct {
     id: u64,
     entities: []const Entity,
     source: ?[]const u8,
 
     const Self = @This();
+    pub const record_magic = "KBF\x01";
 
-    /// Serialize fact to bytes (pure, no I/O)
+    pub fn serializedSize(self: Self) !usize {
+        if (self.entities.len > std.math.maxInt(u32)) return error.FactTooLarge;
+        var size: usize = record_magic.len + 8 + 4 + 1;
+        for (self.entities) |entity| {
+            const len = try entity_key_mod.encodedLen(entity.type, entity.value);
+            if (len > std.math.maxInt(u32)) return error.FactTooLarge;
+            size = std.math.add(usize, size, 4) catch return error.FactTooLarge;
+            size = std.math.add(usize, size, len) catch return error.FactTooLarge;
+        }
+        if (self.source) |source| {
+            if (source.len > std.math.maxInt(u32)) return error.FactTooLarge;
+            size = std.math.add(usize, size, 4) catch return error.FactTooLarge;
+            size = std.math.add(usize, size, source.len) catch return error.FactTooLarge;
+        }
+        return size;
+    }
+
     pub fn serialize(self: Self, buf: []u8) ![]u8 {
-        var fbs = std.io.fixedBufferStream(buf);
-        const writer = fbs.writer();
-
+        const size = try self.serializedSize();
+        if (size > buf.len) return error.BufferTooSmall;
+        var writer = std.Io.Writer.fixed(buf);
+        try writer.writeAll(record_magic);
         try writer.writeInt(u64, self.id, .big);
         try writer.writeInt(u32, @intCast(self.entities.len), .big);
-
         for (self.entities) |entity| {
-            try writer.writeInt(u16, @intCast(entity.type.len), .big);
-            try writer.writeAll(entity.type);
-            try writer.writeInt(u16, @intCast(entity.id.len), .big);
-            try writer.writeAll(entity.id);
+            const len = try entity_key_mod.encodedLen(entity.type, entity.value);
+            try writer.writeInt(u32, @intCast(len), .big);
+            _ = try entity.toKeyBuf(try writer.writableSlice(len));
         }
-
-        if (self.source) |s| {
-            try writer.writeInt(u16, @intCast(s.len), .big);
-            try writer.writeAll(s);
-        } else {
-            try writer.writeInt(u16, 0, .big);
+        try writer.writeByte(if (self.source != null) 1 else 0);
+        if (self.source) |source| {
+            try writer.writeInt(u32, @intCast(source.len), .big);
+            try writer.writeAll(source);
         }
-
-        return fbs.getWritten();
+        return writer.buffered();
     }
 
-    /// Deserialize fact from bytes (pure, no I/O)
     pub fn deserialize(data: []const u8, allocator: std.mem.Allocator) !Self {
-        var fbs = std.io.fixedBufferStream(data);
-        const reader = fbs.reader();
-
-        const id = try reader.readInt(u64, .big);
-        const entity_count = try reader.readInt(u32, .big);
-
-        // Sanity check: entity count can't exceed remaining bytes
-        // Each entity needs at least 4 bytes (2x u16 length fields)
-        const remaining = data.len - fbs.pos;
-        if (entity_count > remaining / 4) return error.InvalidData;
-
-        var entities = try allocator.alloc(Entity, entity_count);
-        errdefer allocator.free(entities);
-
-        for (0..entity_count) |i| {
-            const type_len = try reader.readInt(u16, .big);
-            const type_buf = try allocator.alloc(u8, type_len);
-            errdefer allocator.free(type_buf);
-            _ = try reader.readAll(type_buf);
-
-            const id_len = try reader.readInt(u16, .big);
-            const id_buf = try allocator.alloc(u8, id_len);
-            errdefer allocator.free(id_buf);
-            _ = try reader.readAll(id_buf);
-
-            entities[i] = .{ .type = type_buf, .id = id_buf };
-        }
-
-        const source_len = try reader.readInt(u16, .big);
-        const source = if (source_len > 0) blk: {
-            const src_buf = try allocator.alloc(u8, source_len);
-            _ = try reader.readAll(src_buf);
-            break :blk src_buf;
-        } else null;
-
-        return Self{
-            .id = id,
-            .entities = entities,
-            .source = source,
-        };
-    }
-
-    /// Clone a fact, allocating new memory for all data.
-    pub fn clone(self: Self, allocator: std.mem.Allocator) !Self {
-        const entities = try allocator.alloc(Entity, self.entities.len);
-        errdefer allocator.free(entities);
-
+        var reader = std.Io.Reader.fixed(data);
+        if (!std.mem.eql(u8, try reader.take(record_magic.len), record_magic)) return error.UnsupportedFactVersion;
+        const id = try reader.takeInt(u64, .big);
+        const entity_count = try reader.takeInt(u32, .big);
+        if (entity_count > reader.bufferedLen() / 7) return error.InvalidData;
+        const entities = try allocator.alloc(Entity, entity_count);
         var initialized: usize = 0;
         errdefer {
-            for (entities[0..initialized]) |e| {
-                allocator.free(@constCast(e.type));
-                allocator.free(@constCast(e.id));
-            }
+            for (entities[0..initialized]) |entity| entity.deinit(allocator);
+            allocator.free(entities);
         }
-
-        for (self.entities, 0..) |entity, i| {
-            const type_buf = try allocator.dupe(u8, entity.type);
-            errdefer allocator.free(type_buf);
-            const id_buf = try allocator.dupe(u8, entity.id);
-            entities[i] = .{
-                .type = type_buf,
-                .id = id_buf,
-            };
+        for (entities) |*entity| {
+            const encoded = try reader.take(try reader.takeInt(u32, .big));
+            const key = try entity_key_mod.fromBytes(encoded);
+            entity.* = try (Entity{ .type = key.entityType(), .value = key.value() }).clone(allocator);
             initialized += 1;
         }
-
+        const source_present = try reader.takeByte();
+        const source_bytes: ?[]const u8 = switch (source_present) {
+            0 => null,
+            1 => try reader.take(try reader.takeInt(u32, .big)),
+            else => return error.InvalidData,
+        };
+        if (reader.bufferedLen() != 0) return error.InvalidData;
         return .{
-            .id = self.id,
+            .id = id,
             .entities = entities,
-            .source = if (self.source) |s| try allocator.dupe(u8, s) else null,
+            .source = if (source_bytes) |bytes| try allocator.dupe(u8, bytes) else null,
         };
     }
 
-    /// Free memory allocated by deserialize
+    pub fn clone(self: Self, allocator: std.mem.Allocator) !Self {
+        const entities = try allocator.alloc(Entity, self.entities.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (entities[0..initialized]) |entity| entity.deinit(allocator);
+            allocator.free(entities);
+        }
+        for (self.entities, 0..) |entity, i| {
+            entities[i] = try entity.clone(allocator);
+            initialized += 1;
+        }
+        return .{ .id = self.id, .entities = entities, .source = if (self.source) |source| try allocator.dupe(u8, source) else null };
+    }
+
     pub fn deinit(self: Self, allocator: std.mem.Allocator) void {
-        for (self.entities) |entity| {
-            allocator.free(@constCast(entity.type));
-            allocator.free(@constCast(entity.id));
-        }
+        for (self.entities) |entity| entity.deinit(allocator);
         allocator.free(self.entities);
-        if (self.source) |s| {
-            allocator.free(@constCast(s));
-        }
+        if (self.source) |source| allocator.free(source);
     }
 };
 
 test "entity equality" {
-    const a = Entity{ .type = "book", .id = "odyssey" };
-    const b = Entity{ .type = "book", .id = "odyssey" };
-    const c = Entity{ .type = "book", .id = "iliad" };
+    const a = Entity{ .type = "book", .value = .{ .string = "odyssey" } };
+    const b = Entity{ .type = "book", .value = .{ .string = "odyssey" } };
+    const c = Entity{ .type = "book", .value = .{ .string = "iliad" } };
     try std.testing.expect(a.eql(b));
     try std.testing.expect(!a.eql(c));
 }
 
 test "entity toKey" {
     const allocator = std.testing.allocator;
-    const entity = Entity{ .type = "author", .id = "homer" };
+    const entity = Entity{ .type = "author", .value = .{ .string = "homer" } };
     const key = try entity.toKey(allocator);
     defer allocator.free(key);
     const decoded = try entity_key_mod.fromBytes(key);
@@ -169,8 +163,8 @@ test "fact serialize/deserialize roundtrip" {
     const original = Fact{
         .id = 42,
         .entities = &.{
-            .{ .type = "book", .id = "odyssey" },
-            .{ .type = "author", .id = "homer" },
+            .{ .type = "book", .value = .{ .string = "odyssey" } },
+            .{ .type = "author", .value = .{ .string = "homer" } },
         },
         .source = "test-source",
     };
@@ -184,9 +178,9 @@ test "fact serialize/deserialize roundtrip" {
     try std.testing.expectEqual(original.id, restored.id);
     try std.testing.expectEqual(original.entities.len, restored.entities.len);
     try std.testing.expectEqualStrings(original.entities[0].type, restored.entities[0].type);
-    try std.testing.expectEqualStrings(original.entities[0].id, restored.entities[0].id);
+    try std.testing.expectEqualStrings(original.entities[0].value.string, restored.entities[0].value.string);
     try std.testing.expectEqualStrings(original.entities[1].type, restored.entities[1].type);
-    try std.testing.expectEqualStrings(original.entities[1].id, restored.entities[1].id);
+    try std.testing.expectEqualStrings(original.entities[1].value.string, restored.entities[1].value.string);
     try std.testing.expectEqualStrings(original.source.?, restored.source.?);
 }
 
@@ -196,7 +190,7 @@ test "fact serialize/deserialize with null source" {
     const original = Fact{
         .id = 1,
         .entities = &.{
-            .{ .type = "rel", .id = "test" },
+            .{ .type = "rel", .value = .{ .string = "test" } },
         },
         .source = null,
     };
