@@ -581,6 +581,10 @@ fn cmdDatalog(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return err;
     };
 
+    for (accumulated.queries.items) |query_atoms| {
+        if (query_atoms.len != 1) return error.UnsupportedQueryShape;
+    }
+
     std.debug.print("Parsed {} rules, {} mappings, {} queries\n", .{
         accumulated.rules.items.len,
         accumulated.mappings.items.len,
@@ -635,9 +639,7 @@ fn cmdDatalog(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 
     // Run queries from the file
     for (accumulated.queries.items) |query_atoms| {
-        if (query_atoms.len == 0) continue;
-
-        const pattern = query_atoms[0]; // Single-atom queries for now
+        const pattern = query_atoms[0]; // Validated before evaluation.
         std.debug.print("\n?- {s}(", .{pattern.predicate});
         for (pattern.terms, 0..) |term, i| {
             if (i > 0) std.debug.print(", ", .{});

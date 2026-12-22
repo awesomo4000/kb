@@ -114,9 +114,10 @@ remain zetalog integration work. Do not add a second general engine to kb.
 The initial extraction review used commit `6eae2d9`. Its restricted string
 engine and Zig 0.16.0 dependency pins are a historical baseline, not an
 assessment of the current checkout. Zetalog is under active development in a
-separate working tree, including validation, general tuple rules, provenance,
-aggregation, and update sessions. Integration must use an agreed, tested
-revision rather than assume those uncommitted interfaces are stable.
+separate working tree. At commit `76df135`, it includes validation, general tuple
+rules, provenance, aggregation, and update sessions, while its manifest still
+targets Zig 0.16.0 and its public values remain interned strings. Integration
+must use an agreed, tested revision and coordinate changes to that engine API.
 
 The remaining integration contract is typed tuple input/output with complete
 entity identity, explicit comparison and aggregate semantics, and shared

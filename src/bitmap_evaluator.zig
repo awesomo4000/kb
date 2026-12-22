@@ -41,6 +41,8 @@ pub const BitmapEvaluator = struct {
     relations: RelationMap,
     rules: []const Rule,
     mapped_domains: std.AutoHashMapUnmanaged(u32, []const u8),
+    /// Maximum semi-naive rounds per stratum after the initial pass.
+    max_iterations: usize = 10000,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, rules: []const Rule) BitmapEvaluator {
@@ -63,20 +65,28 @@ pub const BitmapEvaluator = struct {
 
     /// Insert ground facts (rules with empty body) into relations.
     pub fn addGroundFacts(self: *BitmapEvaluator, rules: []const Rule) !void {
+        var arities = try self.collectArities(rules);
+        defer arities.deinit(self.allocator);
+        // Reject malformed input before inserting any facts from this call.
+        for (rules) |rule| {
+            if (rule.body.len != 0) continue;
+            for (rule.head.terms) |term| {
+                if (term == .variable) return error.NonGroundFact;
+            }
+        }
         for (rules) |rule| {
             if (rule.body.len != 0) continue;
             const arity = rule.head.terms.len;
-            if (arity == 0 or arity > 2) continue;
 
             switch (arity) {
                 1 => {
-                    const id0 = try self.internTerm(rule.head.terms[0]) orelse continue;
+                    const id0 = (try self.internTerm(rule.head.terms[0])).?;
                     const rel = try self.ensureRelation(rule.head.predicate, 1);
                     try rel.unary.insert(id0);
                 },
                 2 => {
-                    const id0 = try self.internTerm(rule.head.terms[0]) orelse continue;
-                    const id1 = try self.internTerm(rule.head.terms[1]) orelse continue;
+                    const id0 = (try self.internTerm(rule.head.terms[0])).?;
+                    const id1 = (try self.internTerm(rule.head.terms[1])).?;
                     const rel = try self.ensureRelation(rule.head.predicate, 2);
                     try rel.binary.insert(id0, id1);
                 },
@@ -93,9 +103,17 @@ pub const BitmapEvaluator = struct {
         ff: FactFetcher,
         mappings: []const Mapping,
     ) !void {
+        var arities = try self.collectArities(&.{});
+        defer arities.deinit(self.allocator);
         for (mappings) |mapping| {
             const arity = mapping.args.len;
             if (arity == 0 or arity > 2) return error.UnsupportedMappingArity;
+            try self.registerArity(&arities, mapping.predicate, arity);
+        }
+        for (mappings) |mapping| {
+            const arity = mapping.args.len;
+            // Empty mapped predicates still declare their arity.
+            _ = try self.ensureRelation(mapping.predicate, arity);
 
             const arg_positions = try buildArgPositions(mapping, self.allocator);
             defer self.allocator.free(arg_positions);
@@ -142,16 +160,22 @@ pub const BitmapEvaluator = struct {
     }
 
     /// Run stratified semi-naive fixpoint evaluation.
+    /// Errors may leave partially materialized relations; discard the evaluator.
     pub fn evaluate(self: *BitmapEvaluator) !void {
+        var arities = try self.collectArities(&.{});
+        defer arities.deinit(self.allocator);
+        try stratify_mod.validateSafety(self.rules);
+        for (self.rules) |rule| try validateRuleShape(rule);
+
+        // Reject circular negation before publishing derived relations.
+        const strata = try stratify_mod.stratify(self.rules, self.allocator);
+        defer stratify_mod.freeStrata(strata, self.allocator);
+
         // Pre-create all head relations to prevent RelationMap resize during execution
         for (self.rules) |rule| {
             if (rule.body.len == 0) continue;
             _ = try self.ensureRelation(rule.head.predicate, rule.head.terms.len);
         }
-
-        // Stratify rules
-        const strata = try stratify_mod.stratify(self.rules, self.allocator);
-        defer stratify_mod.freeStrata(strata, self.allocator);
 
         // Evaluate each stratum to fixpoint before moving to the next
         for (strata) |stratum| {
@@ -175,11 +199,10 @@ pub const BitmapEvaluator = struct {
         }
 
         // Phase 2: Semi-naive loop
-        const max_iterations: usize = 10000;
         var iteration: usize = 0;
 
-        while (iteration < max_iterations) {
-            if (!hasNonEmptyRelation(&deltas)) break;
+        while (hasNonEmptyRelation(&deltas)) {
+            if (iteration >= self.max_iterations) return error.IterationLimitExceeded;
             iteration += 1;
 
             var prev_deltas = deltas;
@@ -209,21 +232,25 @@ pub const BitmapEvaluator = struct {
 
     /// Query a pattern against materialized relations.
     pub fn query(self: *BitmapEvaluator, pattern: Atom) ![]Binding {
+        if (pattern.terms.len == 0 or pattern.terms.len > 2) return error.UnsupportedArity;
+        var arities = try self.collectArities(&.{});
+        defer arities.deinit(self.allocator);
+        try self.registerArity(&arities, pattern.predicate, pattern.terms.len);
         const rel_ptr = self.relations.getPtr(pattern.predicate) orelse
             return try self.allocEmptyResults();
 
         if (pattern.terms.len == 2) {
             return switch (rel_ptr.*) {
                 .binary => |*b| self.queryBinary(pattern, b),
-                .unary => self.allocEmptyResults(),
+                .unary => error.ArityMismatch,
             };
         } else if (pattern.terms.len == 1) {
             return switch (rel_ptr.*) {
                 .unary => |*u| self.queryUnary(pattern, u),
-                .binary => self.allocEmptyResults(),
+                .binary => error.ArityMismatch,
             };
         }
-        return try self.allocEmptyResults();
+        unreachable;
     }
 
     /// Free query results returned by query().
@@ -395,6 +422,62 @@ pub const BitmapEvaluator = struct {
     // Private helpers
     // =========================================================================
 
+    fn registerArity(self: *BitmapEvaluator, arities: *std.StringHashMapUnmanaged(usize), predicate: []const u8, arity: usize) !void {
+        if (arity == 0 or arity > 2) return error.UnsupportedArity;
+        const entry = try arities.getOrPut(self.allocator, predicate);
+        if (entry.found_existing) {
+            if (entry.value_ptr.* != arity) return error.ArityMismatch;
+        } else {
+            entry.value_ptr.* = arity;
+        }
+    }
+
+    fn collectArities(self: *BitmapEvaluator, additional: []const Rule) !std.StringHashMapUnmanaged(usize) {
+        var arities: std.StringHashMapUnmanaged(usize) = .{};
+        errdefer arities.deinit(self.allocator);
+        var existing = self.relations.iterator();
+        while (existing.next()) |entry| {
+            const arity: usize = switch (entry.value_ptr.*) {
+                .unary => 1,
+                .binary => 2,
+            };
+            try self.registerArity(&arities, entry.key_ptr.*, arity);
+        }
+        for ([_][]const Rule{ self.rules, additional }) |rules| {
+            for (rules) |rule| {
+                try self.registerArity(&arities, rule.head.predicate, rule.head.terms.len);
+                for (rule.body) |element| {
+                    if (element.getAtom()) |atom| try self.registerArity(&arities, atom.predicate, atom.terms.len);
+                }
+            }
+        }
+        return arities;
+    }
+
+    /// The specialized join implements exactly one shared variable between two
+    /// binary atoms. Reject other shapes before inspecting any relation contents.
+    fn validateRuleShape(rule: Rule) !void {
+        if (rule.body.len == 0) return;
+        const positives = countPositiveAtoms(rule.body);
+        if (positives == 0 or positives > 2) return error.UnsupportedPositiveAtomCount;
+        if (positives == 1) return;
+        const left = getPositiveAtom(rule.body, 0);
+        const right = getPositiveAtom(rule.body, 1);
+        if (left.terms.len != 2 or right.terms.len != 2) return error.UnsupportedJoinShape;
+        for ([_]Atom{ left, right }) |atom| {
+            if (atom.terms[0] == .variable and atom.terms[1] == .variable and
+                std.mem.eql(u8, atom.terms[0].variable, atom.terms[1].variable)) return error.UnsupportedJoinShape;
+        }
+        var shared: usize = 0;
+        for (left.terms) |lt| {
+            if (lt != .variable) continue;
+            for (right.terms) |rt| {
+                if (rt == .variable and std.mem.eql(u8, lt.variable, rt.variable)) shared += 1;
+            }
+        }
+        if (shared != 1) return error.UnsupportedJoinShape;
+    }
+
     fn internTerm(self: *BitmapEvaluator, term: Term) !?u32 {
         return switch (term) {
             .constant => |c| try self.interner.intern(c),
@@ -412,17 +495,25 @@ pub const BitmapEvaluator = struct {
         predicate: []const u8,
         arity: usize,
     ) !*Relation {
-        const gop = try map.getOrPut(self.allocator, predicate);
-        if (!gop.found_existing) {
-            const owned = try self.allocator.dupe(u8, predicate);
-            gop.key_ptr.* = owned;
-            gop.value_ptr.* = switch (arity) {
-                1 => .{ .unary = try UnaryRelation.init(self.allocator) },
-                2 => .{ .binary = try BinaryRelation.init(self.allocator) },
-                else => unreachable,
+        if (arity == 0 or arity > 2) return error.UnsupportedArity;
+        if (map.getPtr(predicate)) |relation| {
+            const existing_arity: usize = switch (relation.*) {
+                .unary => 1,
+                .binary => 2,
             };
+            if (existing_arity != arity) return error.ArityMismatch;
+            return relation;
         }
-        return gop.value_ptr;
+        const owned = try self.allocator.dupe(u8, predicate);
+        errdefer self.allocator.free(owned);
+        var relation: Relation = switch (arity) {
+            1 => .{ .unary = try UnaryRelation.init(self.allocator) },
+            2 => .{ .binary = try BinaryRelation.init(self.allocator) },
+            else => unreachable,
+        };
+        errdefer relation.deinit();
+        try map.put(self.allocator, owned, relation);
+        return map.getPtr(predicate).?;
     }
 
     fn allocEmptyResults(self: *BitmapEvaluator) ![]Binding {
@@ -520,10 +611,10 @@ pub const BitmapEvaluator = struct {
                 if (body_bound[0] != null and body_bound[1] != null) {
                     if (source.contains(body_bound[0].?, body_bound[1].?)) {
                         if (has_filters) {
-                            self.buildVarBindingsFromAtom(body_atom, .{ body_bound[0].?, body_bound[1].? }, &var_bindings);
+                            try self.buildVarBindingsFromAtom(body_atom, .{ body_bound[0].?, body_bound[1].? }, &var_bindings);
                             if (!self.checkAllFilters(rule.body, &var_bindings)) return false;
                         }
-                        const hv = self.computeHeadVals(head, head_from_body, .{ body_bound[0].?, body_bound[1].? }) catch return false;
+                        const hv = try self.computeHeadVals(head, head_from_body, .{ body_bound[0].?, body_bound[1].? });
                         if (!self.targetContains(head.predicate, head_arity, hv)) {
                             try new_tuples.append(self.allocator, hv);
                         }
@@ -534,10 +625,10 @@ pub const BitmapEvaluator = struct {
                     while (iter.next()) |b_val| {
                         if (same_var and c0 != b_val) continue;
                         if (has_filters) {
-                            self.buildVarBindingsFromAtom(body_atom, .{ c0, b_val }, &var_bindings);
+                            try self.buildVarBindingsFromAtom(body_atom, .{ c0, b_val }, &var_bindings);
                             if (!self.checkAllFilters(rule.body, &var_bindings)) continue;
                         }
-                        const hv = self.computeHeadVals(head, head_from_body, .{ c0, b_val }) catch continue;
+                        const hv = try self.computeHeadVals(head, head_from_body, .{ c0, b_val });
                         if (!self.targetContains(head.predicate, head_arity, hv)) {
                             try new_tuples.append(self.allocator, hv);
                         }
@@ -548,10 +639,10 @@ pub const BitmapEvaluator = struct {
                     while (iter.next()) |a_val| {
                         if (same_var and a_val != c1) continue;
                         if (has_filters) {
-                            self.buildVarBindingsFromAtom(body_atom, .{ a_val, c1 }, &var_bindings);
+                            try self.buildVarBindingsFromAtom(body_atom, .{ a_val, c1 }, &var_bindings);
                             if (!self.checkAllFilters(rule.body, &var_bindings)) continue;
                         }
-                        const hv = self.computeHeadVals(head, head_from_body, .{ a_val, c1 }) catch continue;
+                        const hv = try self.computeHeadVals(head, head_from_body, .{ a_val, c1 });
                         if (!self.targetContains(head.predicate, head_arity, hv)) {
                             try new_tuples.append(self.allocator, hv);
                         }
@@ -564,10 +655,10 @@ pub const BitmapEvaluator = struct {
                         while (b_iter.next()) |b_val| {
                             if (same_var and a_val != b_val) continue;
                             if (has_filters) {
-                                self.buildVarBindingsFromAtom(body_atom, .{ a_val, b_val }, &var_bindings);
+                                try self.buildVarBindingsFromAtom(body_atom, .{ a_val, b_val }, &var_bindings);
                                 if (!self.checkAllFilters(rule.body, &var_bindings)) continue;
                             }
-                            const hv = self.computeHeadVals(head, head_from_body, .{ a_val, b_val }) catch continue;
+                            const hv = try self.computeHeadVals(head, head_from_body, .{ a_val, b_val });
                             if (!self.targetContains(head.predicate, head_arity, hv)) {
                                 try new_tuples.append(self.allocator, hv);
                             }
@@ -577,15 +668,23 @@ pub const BitmapEvaluator = struct {
             },
             .unary => |*source| {
                 switch (body_atom.terms[0]) {
-                    .constant => return false,
+                    .constant => {
+                        const value = body_bound[0].?;
+                        if (!source.contains(value)) return false;
+                        if (has_filters and !self.checkAllFilters(rule.body, &var_bindings)) return false;
+                        const hv = try self.computeHeadVals(head, head_from_body, .{ value, 0 });
+                        if (!self.targetContains(head.predicate, head_arity, hv)) {
+                            try new_tuples.append(self.allocator, hv);
+                        }
+                    },
                     .variable => {
                         var iter = source.members.iterator();
                         while (iter.next()) |val| {
                             if (has_filters) {
-                                self.buildVarBindingsFromAtom(body_atom, .{ val, 0 }, &var_bindings);
+                                try self.buildVarBindingsFromAtom(body_atom, .{ val, 0 }, &var_bindings);
                                 if (!self.checkAllFilters(rule.body, &var_bindings)) continue;
                             }
-                            const hv = self.computeHeadVals(head, head_from_body, .{ val, 0 }) catch continue;
+                            const hv = try self.computeHeadVals(head, head_from_body, .{ val, 0 });
                             if (!self.targetContains(head.predicate, head_arity, hv)) {
                                 try new_tuples.append(self.allocator, hv);
                             }
@@ -610,12 +709,12 @@ pub const BitmapEvaluator = struct {
         atom: Atom,
         vals: [2]u32,
         bindings: *std.StringHashMapUnmanaged(u32),
-    ) void {
+    ) !void {
         bindings.clearRetainingCapacity();
         for (atom.terms, 0..) |term, i| {
             if (i >= 2) break;
             switch (term) {
-                .variable => |v| bindings.put(self.allocator, v, vals[i]) catch {},
+                .variable => |v| try bindings.put(self.allocator, v, vals[i]),
                 .constant => {},
             }
         }
@@ -634,7 +733,7 @@ pub const BitmapEvaluator = struct {
     ) !bool {
         const pos0 = getPositiveAtom(rule.body, 0);
         const pos1 = getPositiveAtom(rule.body, 1);
-        const analysis = analyzeJoinAtoms(pos0, pos1, rule.head) catch return false;
+        const analysis = try analyzeJoinAtoms(pos0, pos1, rule.head);
         const has_filters = hasFilters(rule.body);
 
         const left_ptr = left_source.getPtr(pos0.predicate) orelse return false;
@@ -754,14 +853,14 @@ pub const BitmapEvaluator = struct {
                         for (pos0.terms, 0..) |term, ti| {
                             if (ti >= 2) break;
                             switch (term) {
-                                .variable => |v| var_bindings.put(self.allocator, v, left_vals[ti]) catch {},
+                                .variable => |v| try var_bindings.put(self.allocator, v, left_vals[ti]),
                                 .constant => {},
                             }
                         }
                         for (pos1.terms, 0..) |term, ti| {
                             if (ti >= 2) break;
                             switch (term) {
-                                .variable => |v| var_bindings.put(self.allocator, v, right_vals[ti]) catch {},
+                                .variable => |v| try var_bindings.put(self.allocator, v, right_vals[ti]),
                                 .constant => {},
                             }
                         }
@@ -770,13 +869,10 @@ pub const BitmapEvaluator = struct {
 
                     var head_vals: [2]u32 = .{ 0, 0 };
                     for (0..head_arity) |hi| {
-                        head_vals[hi] = resolveHeadValue(
-                            analysis.head_map[hi],
-                            join_val,
-                            left_val,
-                            right_val,
-                            analysis,
-                        );
+                        head_vals[hi] = switch (rule.head.terms[hi]) {
+                            .constant => |value| try self.interner.intern(value),
+                            .variable => resolveHeadValue(analysis.head_map[hi], join_val, left_val, right_val, analysis),
+                        };
                     }
 
                     if (!self.targetContains(rule.head.predicate, head_arity, head_vals)) {
@@ -1001,6 +1097,7 @@ pub const BitmapEvaluator = struct {
             var iter = fwd.iterator();
             while (iter.next()) |val| {
                 var b = Binding.init(self.allocator);
+                errdefer b.deinit();
                 try b.put(t1.variable, self.interner.resolve(val));
                 try results.append(self.allocator, b);
             }
@@ -1009,18 +1106,22 @@ pub const BitmapEvaluator = struct {
             var iter = rev.iterator();
             while (iter.next()) |val| {
                 var b = Binding.init(self.allocator);
+                errdefer b.deinit();
                 try b.put(t0.variable, self.interner.resolve(val));
                 try results.append(self.allocator, b);
             }
         } else {
             // Both variables
+            const same_variable = std.mem.eql(u8, t0.variable, t1.variable);
             var domain_iter = rel.domain.iterator();
             while (domain_iter.next()) |a| {
                 const fwd = rel.getForward(a) orelse continue;
                 const a_str = self.interner.resolve(a);
                 var b_iter = fwd.iterator();
                 while (b_iter.next()) |b| {
+                    if (same_variable and a != b) continue;
                     var binding = Binding.init(self.allocator);
+                    errdefer binding.deinit();
                     try binding.put(t0.variable, a_str);
                     try binding.put(t1.variable, self.interner.resolve(b));
                     try results.append(self.allocator, binding);
@@ -1052,6 +1153,7 @@ pub const BitmapEvaluator = struct {
                 var iter = rel.members.iterator();
                 while (iter.next()) |val| {
                     var b = Binding.init(self.allocator);
+                    errdefer b.deinit();
                     try b.put(v, self.interner.resolve(val));
                     try results.append(self.allocator, b);
                 }
@@ -1694,4 +1796,203 @@ test "bitmap eval: bare number in comparison" {
     }
     try std.testing.expect(found_alice);
     try std.testing.expect(found_carol);
+}
+
+fn expectRejectedProgram(source: []const u8, expected: anyerror) !void {
+    var parser = datalog.Parser.init(std.testing.allocator, source);
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer eval.deinit();
+    try std.testing.expectError(expected, eval.evaluate());
+    // Validation errors must not publish any derived relations.
+    try std.testing.expectEqual(@as(u32, 0), eval.relations.count());
+}
+
+test "bitmap eval contract: unsupported shapes fail even with empty inputs" {
+    const cases = [_]struct { source: []const u8, failure: anyerror }{
+        .{ .source = "p().", .failure = error.UnsupportedArity },
+        .{ .source = "p(a,b,c).", .failure = error.UnsupportedArity },
+        .{ .source = "p(X) :- q(X,Y,Z).", .failure = error.UnsupportedArity },
+        .{ .source = "p(X) :- q(X), not r(X,a,b).", .failure = error.UnsupportedArity },
+        .{ .source = "p(X) :- a(X), b(X), c(X).", .failure = error.UnsupportedPositiveAtomCount },
+        .{ .source = "p(ok) :- not q(no).", .failure = error.UnsupportedPositiveAtomCount },
+        .{ .source = "p(ok) :- 1 < 2.", .failure = error.UnsupportedPositiveAtomCount },
+        .{ .source = "p(X) :- a(X), b(X).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X) :- a(X,Y), b(Y).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X) :- a(X), b(X,Y).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X,Z) :- a(X,Y), b(Z,W).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X,Y) :- a(X,Y), b(X,Y).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X,Y) :- a(X,X), b(X,Y).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X,Y) :- a(X,Y), b(Y,Y).", .failure = error.UnsupportedJoinShape },
+        .{ .source = "p(X) :- q(Y).", .failure = error.UnsafeHeadVariable },
+        .{ .source = "p(X).", .failure = error.NonGroundFact },
+        .{ .source = "p(a). p(a,b).", .failure = error.ArityMismatch },
+        .{ .source = "p(X) :- q(X). r(X) :- q(X,Y).", .failure = error.ArityMismatch },
+        .{ .source = "p(X) :- q(X), not q(X,a).", .failure = error.ArityMismatch },
+    };
+    for (cases) |case| try expectRejectedProgram(case.source, case.failure);
+}
+
+test "bitmap eval contract: malformed ground batch does not partly load" {
+    for ([_][]const u8{ "p(ok). q(X).", "p(ok). q(a,b,c).", "p(ok). p(a,b)." }, [_]anyerror{ error.NonGroundFact, error.UnsupportedArity, error.ArityMismatch }) |source, failure| {
+        var parser = datalog.Parser.init(std.testing.allocator, source);
+        defer parser.deinit();
+        const parsed = try parser.parseProgram();
+        var eval = BitmapEvaluator.init(std.testing.allocator, &.{});
+        defer eval.deinit();
+        try std.testing.expectError(failure, eval.addGroundFacts(parsed.rules));
+        try std.testing.expectEqual(@as(u32, 0), eval.relations.count());
+        try std.testing.expectEqual(@as(u32, 0), eval.interner.count());
+    }
+}
+
+test "bitmap eval contract: predicate arity is consistent across loading calls" {
+    var first = datalog.Parser.init(std.testing.allocator, "p(a).");
+    defer first.deinit();
+    const first_program = try first.parseProgram();
+    var second = datalog.Parser.init(std.testing.allocator, "p(a,b).");
+    defer second.deinit();
+    const second_program = try second.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, &.{});
+    defer eval.deinit();
+    try eval.addGroundFacts(first_program.rules);
+    try std.testing.expectError(error.ArityMismatch, eval.addGroundFacts(second_program.rules));
+    try std.testing.expectEqual(@as(u32, 1), eval.interner.count());
+}
+
+test "bitmap eval contract: query arity errors differ from no matches" {
+    var parser = datalog.Parser.init(std.testing.allocator,
+        \\p(a). pair(a,b).
+        \\out(X) :- absent(X).
+        \\?- p(X,Y).
+        \\?- pair(X).
+        \\?- absent(X,Y).
+        \\?- unknown().
+        \\?- unknown(X,Y,Z).
+        \\?- unknown(X).
+    );
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer eval.deinit();
+    try eval.addGroundFacts(parsed.rules);
+    for (parsed.queries[0..3]) |query_atoms| try std.testing.expectError(error.ArityMismatch, eval.query(query_atoms[0]));
+    for (parsed.queries[3..5]) |query_atoms| try std.testing.expectError(error.UnsupportedArity, eval.query(query_atoms[0]));
+    const empty = try eval.query(parsed.queries[5][0]);
+    defer eval.freeQueryResults(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "bitmap eval contract: repeated query variables require diagonal tuples" {
+    var parser = datalog.Parser.init(std.testing.allocator, "p(a,b). p(a,a). p(b,b). ?- p(X,X).");
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer eval.deinit();
+    try eval.addGroundFacts(parsed.rules);
+    const results = try eval.query(parsed.queries[0][0]);
+    defer eval.freeQueryResults(results);
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    for (results) |binding| try std.testing.expectEqual(@as(u32, 1), binding.count());
+}
+
+test "bitmap eval contract: grounded unary bodies and constant join heads" {
+    var parser = datalog.Parser.init(std.testing.allocator,
+        \\flag(on). flag(off).
+        \\enabled(yes) :- flag(on), not flag(missing), 1 < 2.
+        \\missing(no) :- flag(absent).
+        \\rejected(no) :- flag(on), not flag(off).
+        \\edge(a,b). edge(a,c). edge(a,a).
+        \\next(b,d).
+        \\joined(ok,Z) :- edge(X,Y), next(Y,Z).
+        \\exists(yes) :- edge(X,Y), next(Y,Z).
+        \\diagonal(X) :- edge(X,X).
+        \\?- enabled(yes).
+        \\?- missing(X).
+        \\?- rejected(X).
+        \\?- joined(ok,d).
+        \\?- exists(yes).
+        \\?- diagonal(a).
+    );
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer eval.deinit();
+    try eval.addGroundFacts(parsed.rules);
+    try eval.evaluate();
+    for (parsed.queries, [_]usize{ 1, 0, 0, 1, 1, 1 }) |query_atoms, count| {
+        const results = try eval.query(query_atoms[0]);
+        defer eval.freeQueryResults(results);
+        try std.testing.expectEqual(count, results.len);
+    }
+}
+
+test "bitmap eval contract: iteration exhaustion is an error" {
+    var parser = datalog.Parser.init(std.testing.allocator,
+        \\edge(a,b). edge(b,c). edge(c,d). edge(d,e).
+        \\reach(X,Y) :- edge(X,Y).
+        \\reach(X,Z) :- edge(X,Y), reach(Y,Z).
+        \\?- reach(a,Y).
+    );
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var limited = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer limited.deinit();
+    limited.max_iterations = 1;
+    try limited.addGroundFacts(parsed.rules);
+    try std.testing.expectError(error.IterationLimitExceeded, limited.evaluate());
+
+    var complete = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer complete.deinit();
+    complete.max_iterations = 10;
+    try complete.addGroundFacts(parsed.rules);
+    try complete.evaluate();
+    const results = try complete.query(parsed.queries[0][0]);
+    defer complete.freeQueryResults(results);
+    try std.testing.expectEqual(@as(usize, 4), results.len);
+}
+
+test "bitmap eval contract: no pending deltas need no iterations" {
+    var parser = datalog.Parser.init(std.testing.allocator, "p(X) :- absent(X).");
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer eval.deinit();
+    eval.max_iterations = 0;
+    try eval.evaluate();
+}
+
+fn queryAllocationScenario(allocator: std.mem.Allocator, eval: *BitmapEvaluator, queries: []const []Atom) !void {
+    // Queries do not mutate stored tuples or interned values. Inject failures only
+    // into query-owned allocations so every query branch can be tested separately.
+    const original = eval.allocator;
+    eval.allocator = allocator;
+    defer eval.allocator = original;
+    for (queries) |query_atoms| {
+        const results = try eval.query(query_atoms[0]);
+        defer eval.freeQueryResults(results);
+    }
+}
+
+test "bitmap eval contract: failed queries release all result bindings" {
+    var parser = datalog.Parser.init(std.testing.allocator,
+        \\p(a). p(b). pair(a,b). pair(a,a). pair(b,b).
+        \\?- p(X).
+        \\?- pair(a,Y).
+        \\?- pair(X,b).
+        \\?- pair(X,Y).
+        \\?- pair(X,X).
+        \\?- pair(a,a).
+    );
+    defer parser.deinit();
+    const parsed = try parser.parseProgram();
+    var eval = BitmapEvaluator.init(std.testing.allocator, parsed.rules);
+    defer eval.deinit();
+    try eval.addGroundFacts(parsed.rules);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, queryAllocationScenario, .{ &eval, parsed.queries });
+    // Injected query failures leave the stored relation available for another query.
+    const results = try eval.query(parsed.queries[3][0]);
+    defer eval.freeQueryResults(results);
+    try std.testing.expectEqual(@as(usize, 3), results.len);
 }

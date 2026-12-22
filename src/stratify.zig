@@ -9,6 +9,8 @@ pub const StratificationError = error{
     UnstratifiableProgram,
     UnsafeNegation,
     UnsafeComparison,
+    UnsafeHeadVariable,
+    NonGroundFact,
     OutOfMemory,
 };
 
@@ -179,17 +181,6 @@ fn hasNegation(rules: []const Rule) bool {
     return false;
 }
 
-/// Check if a rule has any negated atoms or comparisons requiring safety validation.
-fn needsSafetyCheck(rule: Rule) bool {
-    for (rule.body) |elem| {
-        switch (elem) {
-            .negated_atom, .comparison => return true,
-            .atom => {},
-        }
-    }
-    return false;
-}
-
 /// Check if a variable is bound by a positive atom in the rule body.
 fn isBoundByPositiveAtom(variable: []const u8, body: []const BodyElement) bool {
     for (body) |other_elem| {
@@ -209,12 +200,16 @@ fn isBoundByPositiveAtom(variable: []const u8, body: []const BodyElement) bool {
     return false;
 }
 
-/// Validate that all variables in negated atoms and comparisons are bound by
+/// Validate that all variables in heads, negated atoms and comparisons are bound by
 /// positive atoms in the same rule body. This is the standard Datalog safety requirement.
 pub fn validateSafety(rules: []const Rule) StratificationError!void {
     for (rules) |rule| {
-        if (rule.body.len == 0) continue;
-        if (!needsSafetyCheck(rule)) continue;
+        if (rule.body.len == 0) {
+            for (rule.head.terms) |term| {
+                if (term == .variable) return error.NonGroundFact;
+            }
+            continue;
+        }
 
         // Check negated atoms
         for (rule.body) |elem| {
@@ -233,6 +228,9 @@ pub fn validateSafety(rules: []const Rule) StratificationError!void {
                     .constant => {},
                 }
             }
+        }
+        for (rule.head.terms) |term| {
+            if (term == .variable and !isBoundByPositiveAtom(term.variable, rule.body)) return error.UnsafeHeadVariable;
         }
 
         // Check comparisons
@@ -273,6 +271,7 @@ fn printRule(rule: Rule) void {
 /// Returns strata in evaluation order (stratum 0 first).
 /// Ground facts (empty body) are excluded from strata.
 pub fn stratify(rules: []const Rule, allocator: Allocator) StratificationError![]Stratum {
+    try validateSafety(rules);
     // Collect non-ground rules
     var non_ground = std.ArrayListUnmanaged(Rule).empty;
     defer non_ground.deinit(allocator);
@@ -285,9 +284,6 @@ pub fn stratify(rules: []const Rule, allocator: Allocator) StratificationError![
     if (non_ground.items.len == 0) {
         return allocator.alloc(Stratum, 0) catch return error.OutOfMemory;
     }
-
-    // Validate safety before proceeding
-    try validateSafety(non_ground.items);
 
     // Fast path: no negation -> single stratum
     if (!hasNegation(non_ground.items)) {

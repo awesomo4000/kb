@@ -93,6 +93,10 @@ sharing a store across threads requires a thread-safe allocator. Keep snapshots
 short-lived because their old pages remain pinned until they close. An iterator
 error ends that iteration; discard it or create a new iterator to retry.
 
+The legacy interner and bitmap persistence helpers open additional named
+databases through `store.env`. Serialize those helper calls externally;
+the concurrency contract above applies to the `FactStore` storage API.
+
 Run storage tests independently with:
 
 ```sh
@@ -198,6 +202,18 @@ contains its original engine; this change does not complete that extraction.
 ## Language Features
 
 kb uses Datalog — a declarative language where you define rules that derive new facts from existing ones. The engine applies rules repeatedly until no new facts are derived (fixpoint).
+
+The bundled evaluator supports unary and binary predicates, one positive body
+atom, or two binary body atoms sharing exactly one variable. Two-atom joins with
+repeated variables inside an atom are also unsupported. Other join/body shapes
+return explicit errors. Predicate arities must agree, facts must be ground, and
+head/filter variables must be bound by positive body atoms. CLI queries accept
+one atom; expose a supported conjunction through a rule before querying it.
+
+`BitmapEvaluator.max_iterations` defaults to 10,000 delta rounds per stratum.
+Exhaustion returns `IterationLimitExceeded`. A failed evaluation can leave
+partial in-memory state; discard the evaluator instead of using it as a complete
+result. General rule evaluation and atomic engine sessions belong to zetalog.
 
 ### Rules and recursion
 

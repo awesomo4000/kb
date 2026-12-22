@@ -25,3 +25,6 @@
 - Reuse committed database handles and support independent snapshots on the same thread or across threads.
 - Keep CLI lookups and complete Datalog mapping loads on one consistent snapshot.
 - Test concurrent readers/writers, full-map batch rollback, and recovery after terminating an uncommitted child writer.
+- Reject unsupported evaluator rule/query shapes, inconsistent arities, and unsafe heads instead of returning incomplete answers.
+- Report fixpoint iteration exhaustion and propagate allocation errors during rule matching.
+- Correct grounded unary rules, constant join heads, and repeated-variable query matching.

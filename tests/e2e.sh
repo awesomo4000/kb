@@ -204,6 +204,30 @@ assert_contains "$OUTPUT" "P = Carol" "Carol is a top threat"
 assert_contains "$OUTPUT" "P = Eve" "Eve is a top threat"
 assert_contains "$OUTPUT" "(3 results)" "3 top threats"
 
+# Test 11: Reject a multi-atom query before evaluating or printing partial results.
+echo ""
+echo "--- Test: Unsupported multi-atom query ---"
+MULTI_DL="$TEST_DIR/multi_query.dl"
+cat > "$MULTI_DL" << 'EOF'
+edge("a", "b").
+edge("b", "c").
+?- edge("a", X), edge(X, "missing").
+EOF
+if OUTPUT=$("$KB" datalog "$MULTI_DL" 2>&1); then
+    echo "  FAIL: expected multi-atom query to exit non-zero"
+    FAILED=1
+else
+    assert_contains "$OUTPUT" "UnsupportedQueryShape" "multi-atom query rejected explicitly"
+fi
+if echo "$OUTPUT" | grep -Eq 'Evaluation complete|X = b|\(1 results\)'; then
+    echo "  FAIL: unsupported query printed evaluation or first-atom results"
+    echo "    Got: $OUTPUT"
+    FAILED=1
+else
+    echo "  OK: no evaluation or partial query results"
+fi
+rm -f "$MULTI_DL"
+
 
 echo ""
 if [ "$FAILED" -eq 0 ]; then
