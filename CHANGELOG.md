@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased - 12/21/2026
+## Unreleased - 12/22/2026
 
 - Pin Zig 0.17.1, zig-lmdb 0.3.1 (LMDB 1.0.4), and rawr 0.17.1.
 - Migrate library, CLI, tests, and benchmark I/O and container APIs.
@@ -20,3 +20,4 @@
 - Add tagged JSON ingestion, typed CLI lookup/display, and a standalone embedding example.
 - Reject unsupported typed Datalog mappings and ambiguous domain projections; enforce repeated mapping variable identity.
 - Add typed round-trip, boundary, malformed-format, ownership, rollback, and legacy-format regression coverage.
+- Update CI to Zig 0.17.1 and run end-to-end tests in isolated temporary databases.
